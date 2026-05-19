@@ -6,6 +6,7 @@ repositories, translate them to Iraqi Arabic, and send to Telegram.
 
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -163,13 +164,15 @@ def start_scheduler() -> BackgroundScheduler:
     scheduler.start()
     logger.info("Scheduler started: daily pipeline every 24 hours")
 
-    # Schedule initial run with a short delay so it doesn't block bot startup
+    # Schedule initial run 30s after startup so the bot is fully ready
+    run_at = datetime.now(tz=timezone.utc) + timedelta(seconds=30)
     scheduler.add_job(
         _run_daily_pipeline,
         trigger="date",
+        run_date=run_at,
         id="initial_pipeline_run",
         name="Initial Pipeline Run",
     )
-    logger.info("Initial pipeline execution scheduled (non-blocking)")
+    logger.info("Initial pipeline execution scheduled for %s", run_at.isoformat())
 
     return scheduler

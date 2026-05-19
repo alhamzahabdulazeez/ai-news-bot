@@ -2,11 +2,6 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends gcc && \
-    rm -rf /var/lib/apt/lists/*
-
 # Copy and install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -27,6 +22,7 @@ RUN mkdir -p /app/data && chmod 777 /app/data
 ENV TELEGRAM_TOKEN=""
 ENV GEMINI_API_KEY=""
 ENV CHAT_ID=""
+ENV GITHUB_TOKEN=""
 ENV BOT_DATA_DIR="/app/data"
 ENV PYTHONUNBUFFERED=1
 

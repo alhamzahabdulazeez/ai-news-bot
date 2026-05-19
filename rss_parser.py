@@ -4,6 +4,8 @@ Parses major AI/ML RSS feeds and returns structured article data.
 """
 
 import logging
+import re
+from calendar import timegm
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -65,8 +67,6 @@ def parse_feeds() -> list[Article]:
                 summary = entry.get("summary", entry.get("description", ""))
                 # Strip HTML tags from summary
                 if summary:
-                    import re
-
                     summary = re.sub(r"<[^>]+>", "", summary).strip()
                     summary = summary[:500]
 
@@ -107,8 +107,6 @@ def filter_recent_articles(articles: list[Article], hours: int = 24) -> list[Art
         try:
             parsed_time = feedparser._parse_date(article.published)
             if parsed_time:
-                from calendar import timegm
-
                 article_ts = timegm(parsed_time)
                 if article_ts >= cutoff:
                     recent.append(article)
