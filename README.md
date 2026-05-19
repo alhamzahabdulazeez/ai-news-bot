@@ -1,3 +1,12 @@
+---
+title: AI News Bot
+emoji: 🤖
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+pinned: false
+---
+
 # AI News Bot 🤖
 
 Autonomous Telegram bot for AI news aggregation and GitHub tool searching,
