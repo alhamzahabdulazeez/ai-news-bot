@@ -44,7 +44,9 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         bot_instance: The TeleBot instance to register handlers on.
     """
 
-    @bot_instance.message_handler(commands=["start"])
+    @bot_instance.message_handler(
+        commands=["start"], chat_types=["private", "group", "supergroup"]
+    )
     def handle_start(message: telebot.types.Message) -> None:
         welcome_text = (
             "🤖 *مرحبا! أني بوت أخبار الذكاء الاصطناعي*\n\n"
@@ -61,7 +63,9 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         except Exception:
             logger.exception("Failed to send start message")
 
-    @bot_instance.message_handler(commands=["help"])
+    @bot_instance.message_handler(
+        commands=["help"], chat_types=["private", "group", "supergroup"]
+    )
     def handle_help(message: telebot.types.Message) -> None:
         help_text = (
             "📋 *الأوامر المتاحة:*\n\n"
@@ -77,7 +81,9 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         except Exception:
             logger.exception("Failed to send help message")
 
-    @bot_instance.message_handler(commands=["status"])
+    @bot_instance.message_handler(
+        commands=["status"], chat_types=["private", "group", "supergroup"]
+    )
     def handle_status(message: telebot.types.Message) -> None:
         from state_manager import get_last_run
 
@@ -92,7 +98,9 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         except Exception:
             logger.exception("Failed to send status message")
 
-    @bot_instance.message_handler(func=lambda message: True)
+    @bot_instance.message_handler(
+        func=lambda message: True, chat_types=["private", "group", "supergroup"]
+    )
     def handle_search(message: telebot.types.Message) -> None:
         """Handle free-text messages as tool search queries."""
         user_text = message.text
