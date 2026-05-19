@@ -120,58 +120,75 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         except Exception:
             logger.warning("Failed to send typing action")
 
+        # Step 1: Extract English keywords via Gemini
+        print(f"[SEARCH] Step 1: Gemini extraction for: {user_text}")
         try:
-            # Step 1: Extract keywords via Gemini
-            print(f"[SEARCH] Step 1: Gemini extraction for: {user_text}")
             search_query = extract_search_qualifiers(user_text)
-            print(f"[SEARCH] Step 1 result: {search_query!r}")
-
-            if not search_query or not search_query.strip():
-                print("[SEARCH] Empty query, falling back to raw text")
-                search_query = user_text
-
-            # Step 2: Search GitHub
-            print(f"[SEARCH] Step 2: GitHub search for: {search_query}")
-            repos = search_repos_by_query(search_query, max_results=3)
-            print(f"[SEARCH] Step 2 result: {len(repos)} repos found")
-
-            if not repos:
-                bot_instance.reply_to(
-                    message,
-                    f"😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!\n\n"
-                    f"[Debug] query sent to GitHub: {search_query}",
-                )
-                return
-
-            # Prepare repo data for translation
-            repo_dicts = [
-                {
-                    "name": repo.full_name,
-                    "description": repo.description,
-                    "url": repo.html_url,
-                    "stars": str(repo.stars),
-                    "language": repo.language,
-                }
-                for repo in repos
-            ]
-
-            # Translate results to Iraqi Arabic
-            translated = translate_repo_results(repo_dicts)
-
-            header = f"🔍 *نتائج البحث عن:* `{user_text[:50]}`\n\n"
-            bot_instance.reply_to(message, header + translated)
-            logger.info("Sent %d results to user %s", len(repos), message.from_user.id)
-
         except Exception as e:
-            print(f"[SEARCH] EXCEPTION: {e}")
-            logger.exception("Search handler failed for query: %s", user_text)
-            try:
-                bot_instance.reply_to(
-                    message,
-                    f"😕 ما لكيت نتائج لهذا البحث.\n\n[Debug Info]: {e!s}",
-                )
-            except Exception:
-                logger.exception("Failed to send error message")
+            print(f"[SEARCH] Gemini EXCEPTION: {e}")
+            bot_instance.reply_to(
+                message,
+                f"⚠️ خطأ بـ Gemini API.\n\n[Debug]: {e!s}",
+            )
+            return
+
+        if not search_query:
+            bot_instance.reply_to(
+                message,
+                "⚠️ ما كدرت أستخرج كلمات بحث إنجليزية. جرب مرة ثانية.",
+            )
+            return
+
+        print(f"[SEARCH] Gemini Keywords: {search_query}")
+
+        # Step 2: Search GitHub with English keywords only
+        print(f"[SEARCH] Step 2: GitHub search for: {search_query}")
+        try:
+            repos = search_repos_by_query(search_query, max_results=3)
+        except Exception as e:
+            print(f"[SEARCH] GitHub EXCEPTION: {e}")
+            bot_instance.reply_to(
+                message,
+                f"⚠️ خطأ بـ GitHub API.\n\n[Debug]: {e!s}",
+            )
+            return
+
+        print(f"[SEARCH] Step 2 result: {len(repos)} repos found")
+
+        if not repos:
+            bot_instance.reply_to(
+                message,
+                f"😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!\n\n"
+                f"[Debug] Gemini keywords: {search_query}",
+            )
+            return
+
+        # Prepare repo data for translation
+        repo_dicts = [
+            {
+                "name": repo.full_name,
+                "description": repo.description,
+                "url": repo.html_url,
+                "stars": str(repo.stars),
+                "language": repo.language,
+            }
+            for repo in repos
+        ]
+
+        # Translate results to Iraqi Arabic
+        try:
+            translated = translate_repo_results(repo_dicts)
+        except Exception as e:
+            print(f"[SEARCH] Translation EXCEPTION: {e}")
+            bot_instance.reply_to(
+                message,
+                f"⚠️ خطأ بالترجمة.\n\n[Debug]: {e!s}",
+            )
+            return
+
+        header = f"🔍 *نتائج البحث عن:* `{user_text[:50]}`\n\n"
+        bot_instance.reply_to(message, header + translated)
+        logger.info("Sent %d results to user %s", len(repos), message.from_user.id)
 
 
 def send_message(chat_id: str, text: str) -> bool:
