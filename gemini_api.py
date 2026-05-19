@@ -94,30 +94,51 @@ def extract_search_qualifiers(user_text: str) -> str:
     Returns:
         A GitHub search query string with appropriate qualifiers.
     """
-    prompt = f"""You are a GitHub search expert. Extract strict GitHub search
-qualifiers from the following user description.
+    prompt = f"""You are a GitHub search expert. Convert the following user
+description into a simple English GitHub search query.
 
 Rules:
-1. Return ONLY the search query string, nothing else.
-2. Use GitHub search syntax (e.g., "text-to-speech topic:ai language:python").
-3. Include relevant topic qualifiers where appropriate.
-4. Keep the query concise and focused.
-5. Do NOT include any explanation or formatting.
+1. Return ONLY the search query string on a single line, nothing else.
+2. Use simple English keywords that GitHub can match (e.g., "text to speech AI").
+3. You may add topic qualifiers like topic:ai or language:python if relevant.
+4. Keep it to 2-5 keywords maximum. Do NOT over-specify.
+5. Do NOT wrap in quotes, backticks, or code blocks.
+6. Do NOT include any explanation.
 
 User's description:
 "{user_text}"
 
-GitHub search query:"""
+Search query:"""
 
     try:
         model = _get_model()
         response = model.generate_content(prompt)
-        query = response.text.strip().strip('"').strip("'")
+
+        # Safely extract text from response
+        if not response.candidates:
+            logger.warning("Gemini returned no candidates for qualifier extraction")
+            return user_text
+
+        raw_text = response.text.strip()
+        logger.info("Gemini raw qualifier output: %r", raw_text)
+
+        # Clean up common Gemini formatting artifacts
+        query = raw_text.strip('"').strip("'").strip("`")
+        # Remove markdown code block wrappers
+        if query.startswith("```"):
+            query = query.split("\n", 1)[-1]
+        if query.endswith("```"):
+            query = query.rsplit("```", 1)[0]
+        query = query.strip()
+
+        if not query:
+            logger.warning("Gemini returned empty query, using original text")
+            return user_text
+
         logger.info("Extracted search qualifiers: %s", query)
         return query
     except Exception:
         logger.exception("Gemini qualifier extraction failed")
-        # Fallback: use user text directly as search query
         return user_text
 
 
