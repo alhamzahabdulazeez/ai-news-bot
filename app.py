@@ -1,15 +1,19 @@
 """Main entry point for the Telegram AI News Bot.
 
-Starts both the APScheduler background pipeline and the Telegram bot
-polling loop simultaneously.
+Starts the HTTP health-check server (port 7860), the APScheduler
+background pipeline, and the Telegram bot polling loop simultaneously.
 """
 
 import logging
 import signal
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from scheduler import start_scheduler
 from telegram_handlers import start_polling
+
+HEALTH_PORT = 7860
 
 # Configure logging
 logging.basicConfig(
@@ -34,12 +38,34 @@ def _handle_shutdown(signum: int, _frame: object) -> None:
     sys.exit(0)
 
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    """Minimal HTTP handler for HF Spaces health checks."""
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is Running")
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        logger.debug("Health check: %s", args[0] if args else "")
+
+
+def _start_health_server() -> None:
+    """Start the HTTP health server in a daemon thread."""
+    server = HTTPServer(("0.0.0.0", HEALTH_PORT), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info("Health-check server listening on 0.0.0.0:%d", HEALTH_PORT)
+
+
 def main() -> None:
     """Start the bot application.
 
     1. Register signal handlers for graceful shutdown.
-    2. Start the APScheduler background scheduler.
-    3. Start the Telegram bot polling loop (blocks main thread).
+    2. Start the HTTP health-check server on port 7860.
+    3. Start the APScheduler background scheduler.
+    4. Start the Telegram bot polling loop (blocks main thread).
     """
     logger.info("=" * 50)
     logger.info("Telegram AI News Bot starting...")
@@ -47,6 +73,9 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
+
+    # Start health-check server for HF Spaces
+    _start_health_server()
 
     # Start the background scheduler (runs daily pipeline)
     scheduler = start_scheduler()

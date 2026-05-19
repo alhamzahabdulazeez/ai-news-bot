@@ -30,4 +30,6 @@ ENV CHAT_ID=""
 ENV BOT_DATA_DIR="/app/data"
 ENV PYTHONUNBUFFERED=1
 
+EXPOSE 7860
+
 CMD ["python", "app.py"]
