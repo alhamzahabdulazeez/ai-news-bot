@@ -42,6 +42,14 @@ def _run_daily_pipeline() -> None:
         logger.error("CHAT_ID not set, skipping daily pipeline")
         return
 
+    try:
+        _execute_pipeline()
+    except Exception:
+        logger.exception("Daily pipeline failed — will retry next cycle")
+
+
+def _execute_pipeline() -> None:
+    """Inner pipeline logic, wrapped by _run_daily_pipeline for safety."""
     logger.info("=== Starting daily aggregation pipeline ===")
 
     # --- Phase 1: Collect RSS articles ---
@@ -155,8 +163,13 @@ def start_scheduler() -> BackgroundScheduler:
     scheduler.start()
     logger.info("Scheduler started: daily pipeline every 24 hours")
 
-    # Run immediately on first start
-    logger.info("Running initial pipeline execution...")
-    _run_daily_pipeline()
+    # Schedule initial run with a short delay so it doesn't block bot startup
+    scheduler.add_job(
+        _run_daily_pipeline,
+        trigger="date",
+        id="initial_pipeline_run",
+        name="Initial Pipeline Run",
+    )
+    logger.info("Initial pipeline execution scheduled (non-blocking)")
 
     return scheduler

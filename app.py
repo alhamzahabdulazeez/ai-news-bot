@@ -76,17 +76,20 @@ def main() -> None:
 
     # Start health-check server for HF Spaces
     _start_health_server()
+    logger.info("Health server started, proceeding to scheduler...")
 
     # Start the background scheduler (runs daily pipeline)
     scheduler = start_scheduler()
+    logger.info("Scheduler started, proceeding to Telegram polling...")
 
     try:
         # Start Telegram polling (blocks main thread)
+        logger.info("Starting Telegram bot polling NOW")
         start_polling()
     except KeyboardInterrupt:
         logger.info("Bot stopped by keyboard interrupt")
     except Exception:
-        logger.exception("Bot crashed unexpectedly")
+        logger.exception("Bot polling crashed — this should not happen")
     finally:
         scheduler.shutdown(wait=False)
         logger.info("Scheduler shut down. Goodbye.")
