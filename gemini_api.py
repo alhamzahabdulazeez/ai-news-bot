@@ -85,14 +85,15 @@ Items to translate:
         return "⚠️ خطأ في الترجمة - Translation error occurred."
 
 
-def extract_search_qualifiers(user_text: str) -> str:
+def extract_search_qualifiers(user_text: str) -> str | None:
     """Extract GitHub search keywords from a user's natural language query.
 
     Args:
         user_text: The user's message describing a tool they want to find.
 
     Returns:
-        A simple English keyword string for GitHub search.
+        A simple English keyword string for GitHub search, or None if
+        extraction failed.
     """
     prompt = (
         "You are a keyword extractor. Translate the user's Arabic request "
@@ -102,32 +103,31 @@ def extract_search_qualifiers(user_text: str) -> str:
         f'User request: "{user_text}"'
     )
 
-    try:
-        model = _get_model()
-        response = model.generate_content(prompt)
-        raw_text = response.text.strip()
-        print(f"[GEMINI] Raw output: {raw_text!r}")
-        logger.info("[GEMINI] Raw output: %r", raw_text)
+    print(f"[GEMINI] Calling API with prompt for: {user_text[:80]}")
+    model = _get_model()
+    response = model.generate_content(prompt)
+    raw_text = response.text.strip()
+    print(f"[GEMINI] Raw output: {raw_text!r}")
 
-        # Strip any formatting artifacts Gemini might add
-        query = raw_text.strip('"').strip("'").strip("`").strip()
-        if query.startswith("```"):
-            query = query.split("\n", 1)[-1]
-        if query.endswith("```"):
-            query = query.rsplit("```", 1)[0]
-        query = query.strip()
+    # Strip any formatting artifacts Gemini might add
+    query = raw_text.strip('"').strip("'").strip("`").strip()
+    if query.startswith("```"):
+        query = query.split("\n", 1)[-1]
+    if query.endswith("```"):
+        query = query.rsplit("```", 1)[0]
+    query = query.strip()
 
-        if not query:
-            print(f"[GEMINI] Empty result, falling back to: {user_text}")
-            return user_text
+    if not query:
+        print("[GEMINI] Empty result after cleanup")
+        return None
 
-        print(f"[GEMINI] Final keywords: {query}")
-        logger.info("[GEMINI] Final keywords: %s", query)
-        return query
-    except Exception as e:
-        print(f"[GEMINI] ERROR: {e}")
-        logger.exception("Gemini keyword extraction failed")
-        return user_text
+    # Verify the result is actually English (ASCII), not echoed Arabic
+    if not query.isascii():
+        print(f"[GEMINI] Output is NOT English: {query!r}")
+        return None
+
+    print(f"[GEMINI] Final keywords: {query}")
+    return query
 
 
 def translate_repo_results(repos: list[dict[str, str]]) -> str:
