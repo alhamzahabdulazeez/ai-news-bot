@@ -86,45 +86,31 @@ Items to translate:
 
 
 def extract_search_qualifiers(user_text: str) -> str:
-    """Extract GitHub search qualifiers from a user's natural language query.
+    """Extract GitHub search keywords from a user's natural language query.
 
     Args:
         user_text: The user's message describing a tool they want to find.
 
     Returns:
-        A GitHub search query string with appropriate qualifiers.
+        A simple English keyword string for GitHub search.
     """
-    prompt = f"""You are a GitHub search expert. Convert the following user
-description into a simple English GitHub search query.
-
-Rules:
-1. Return ONLY the search query string on a single line, nothing else.
-2. Use simple English keywords that GitHub can match (e.g., "text to speech AI").
-3. You may add topic qualifiers like topic:ai or language:python if relevant.
-4. Keep it to 2-5 keywords maximum. Do NOT over-specify.
-5. Do NOT wrap in quotes, backticks, or code blocks.
-6. Do NOT include any explanation.
-
-User's description:
-"{user_text}"
-
-Search query:"""
+    prompt = (
+        "You are a keyword extractor. Translate the user's Arabic request "
+        "into 2-4 English keywords for a GitHub search. RETURN ONLY THE "
+        "KEYWORDS. No intro, no markdown, no punctuation. Just words "
+        "separated by spaces.\n\n"
+        f'User request: "{user_text}"'
+    )
 
     try:
         model = _get_model()
         response = model.generate_content(prompt)
-
-        # Safely extract text from response
-        if not response.candidates:
-            logger.warning("Gemini returned no candidates for qualifier extraction")
-            return user_text
-
         raw_text = response.text.strip()
-        logger.info("Gemini raw qualifier output: %r", raw_text)
+        print(f"[GEMINI] Raw output: {raw_text!r}")
+        logger.info("[GEMINI] Raw output: %r", raw_text)
 
-        # Clean up common Gemini formatting artifacts
-        query = raw_text.strip('"').strip("'").strip("`")
-        # Remove markdown code block wrappers
+        # Strip any formatting artifacts Gemini might add
+        query = raw_text.strip('"').strip("'").strip("`").strip()
         if query.startswith("```"):
             query = query.split("\n", 1)[-1]
         if query.endswith("```"):
@@ -132,13 +118,15 @@ Search query:"""
         query = query.strip()
 
         if not query:
-            logger.warning("Gemini returned empty query, using original text")
+            print(f"[GEMINI] Empty result, falling back to: {user_text}")
             return user_text
 
-        logger.info("Extracted search qualifiers: %s", query)
+        print(f"[GEMINI] Final keywords: {query}")
+        logger.info("[GEMINI] Final keywords: %s", query)
         return query
-    except Exception:
-        logger.exception("Gemini qualifier extraction failed")
+    except Exception as e:
+        print(f"[GEMINI] ERROR: {e}")
+        logger.exception("Gemini keyword extraction failed")
         return user_text
 
 

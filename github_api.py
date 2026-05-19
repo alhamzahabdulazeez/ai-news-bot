@@ -6,6 +6,7 @@ Handles searching for AI-related repositories and fetching repository details.
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import requests
 
@@ -35,7 +36,7 @@ def _build_headers() -> dict[str, str]:
     """Build request headers for GitHub API."""
     return {
         "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "TelegramAIBot/1.0",
+        "User-Agent": "Mozilla/5.0",
     }
 
 
@@ -106,37 +107,31 @@ def search_repos_by_query(query: str, max_results: int = 3) -> list[Repository]:
         logger.warning("Empty search query provided")
         return []
 
-    params = {
-        "q": query,
-        "sort": "stars",
-        "order": "desc",
-        "per_page": min(max_results, 100),
-    }
+    encoded_query = quote(query)
+    url = f"{GITHUB_SEARCH_URL}?q={encoded_query}&sort=stars&order=desc&per_page={min(max_results, 100)}"
 
     try:
-        logger.info("GitHub API request: q=%s", query)
+        print(f"[GITHUB] Request URL: {url}")
+        logger.info("[GITHUB] Request URL: %s", url)
         response = requests.get(
-            GITHUB_SEARCH_URL,
-            params=params,
+            url,
             headers=_build_headers(),
             timeout=REQUEST_TIMEOUT,
         )
+        print(f"[GITHUB] Status: {response.status_code}, Body: {response.text[:300]}")
         logger.info(
-            "GitHub API response: status=%d, url=%s",
+            "[GITHUB] Status: %d, Body preview: %s",
             response.status_code,
-            response.url,
+            response.text[:300],
         )
 
         if response.status_code == 403:
-            logger.error(
-                "GitHub API rate limit hit: %s",
-                response.json().get("message", "Unknown"),
-            )
+            logger.error("[GITHUB] Rate limit hit: %s", response.text[:500])
             return []
 
         if response.status_code == 422:
             logger.error(
-                "GitHub API validation error for query '%s': %s",
+                "[GITHUB] Validation error for query '%s': %s",
                 query,
                 response.text[:500],
             )
@@ -147,8 +142,9 @@ def search_repos_by_query(query: str, max_results: int = 3) -> list[Repository]:
 
         total_count = data.get("total_count", 0)
         items = data.get("items", [])
+        print(f"[GITHUB] total_count={total_count}, items_returned={len(items)}")
         logger.info(
-            "GitHub search results: total_count=%d, items_returned=%d",
+            "[GITHUB] total_count=%d, items_returned=%d",
             total_count,
             len(items),
         )
