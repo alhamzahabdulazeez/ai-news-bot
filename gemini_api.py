@@ -19,7 +19,7 @@ _client_configured = False
 
 def _ensure_configured() -> None:
     """Configure the Gemini client if not already done."""
-    global _client_configured
+    global _client_configured  # noqa: PLW0603
     if not _client_configured:
         if not GEMINI_API_KEY:
             raise RuntimeError("GEMINI_API_KEY environment variable is not set")
@@ -31,6 +31,40 @@ def _get_model() -> genai.GenerativeModel:
     """Get a configured Gemini GenerativeModel instance."""
     _ensure_configured()
     return genai.GenerativeModel(MODEL_NAME)
+
+
+def _safe_response_text(response: object) -> str | None:
+    """Safely extract text from a Gemini response.
+
+    Handles blocked responses, empty candidates, and missing text
+    without raising exceptions.
+
+    Args:
+        response: The Gemini GenerateContentResponse object.
+
+    Returns:
+        The response text string, or None if unavailable.
+    """
+    try:
+        text = response.text  # type: ignore[union-attr]
+        if text:
+            return text.strip()
+    except (ValueError, AttributeError):
+        # ValueError: response blocked by safety filters (no text)
+        # AttributeError: malformed response object
+        pass
+
+    # Try to extract from candidates directly
+    try:
+        candidates = response.candidates  # type: ignore[union-attr]
+        if candidates and candidates[0].content and candidates[0].content.parts:
+            part_text = candidates[0].content.parts[0].text
+            if part_text:
+                return part_text.strip()
+    except (AttributeError, IndexError, TypeError):
+        pass
+
+    return None
 
 
 def translate_and_summarize_batch(items: list[dict[str, str]]) -> str:
@@ -77,9 +111,12 @@ Items to translate:
     try:
         model = _get_model()
         response = model.generate_content(prompt)
-        result = response.text.strip()
-        logger.info("Successfully translated batch of %d items", len(items))
-        return result
+        result = _safe_response_text(response)
+        if result:
+            logger.info("Translated batch of %d items", len(items))
+            return result
+        logger.warning("Gemini returned empty translation for %d items", len(items))
+        return "⚠️ خطأ في الترجمة - Translation returned empty."
     except Exception:
         logger.exception("Gemini translation failed for batch of %d items", len(items))
         return "⚠️ خطأ في الترجمة - Translation error occurred."
@@ -87,6 +124,10 @@ Items to translate:
 
 def extract_search_qualifiers(user_text: str) -> str | None:
     """Extract GitHub search keywords from a user's natural language query.
+
+    This function never raises exceptions. All errors are logged and
+    result in a ``None`` return so the caller can display a friendly
+    error message.
 
     Args:
         user_text: The user's message describing a tool they want to find.
@@ -103,11 +144,23 @@ def extract_search_qualifiers(user_text: str) -> str | None:
         f'User request: "{user_text}"'
     )
 
-    print(f"[GEMINI] Calling API with prompt for: {user_text[:80]}")
-    model = _get_model()
-    response = model.generate_content(prompt)
-    raw_text = response.text.strip()
-    print(f"[GEMINI] Raw output: {raw_text!r}")
+    try:
+        logger.info("[GEMINI] Calling API for: %s", user_text[:80])
+        print(f"[GEMINI] Calling API with prompt for: {user_text[:80]}")
+        model = _get_model()
+        response = model.generate_content(prompt)
+        raw_text = _safe_response_text(response)
+        print(f"[GEMINI] Raw output: {raw_text!r}")
+
+        if not raw_text:
+            logger.warning("[GEMINI] Empty or blocked response")
+            print("[GEMINI] Empty or blocked response")
+            return None
+
+    except Exception:
+        logger.exception("[GEMINI] API call failed")
+        print("[GEMINI] API call EXCEPTION — see logs")
+        return None
 
     # Strip any formatting artifacts Gemini might add
     query = raw_text.strip('"').strip("'").strip("`").strip()
@@ -124,9 +177,11 @@ def extract_search_qualifiers(user_text: str) -> str | None:
     # Verify the result is actually English (ASCII), not echoed Arabic
     if not query.isascii():
         print(f"[GEMINI] Output is NOT English: {query!r}")
+        logger.warning("[GEMINI] Non-ASCII output: %r", query)
         return None
 
     print(f"[GEMINI] Final keywords: {query}")
+    logger.info("[GEMINI] Final keywords: %s", query)
     return query
 
 
@@ -176,9 +231,12 @@ Repositories:
     try:
         model = _get_model()
         response = model.generate_content(prompt)
-        result = response.text.strip()
-        logger.info("Successfully translated %d repo results", len(repos))
-        return result
+        result = _safe_response_text(response)
+        if result:
+            logger.info("Translated %d repo results", len(repos))
+            return result
+        logger.warning("Gemini returned empty repo translation")
+        return "⚠️ خطأ في الترجمة - Translation returned empty."
     except Exception:
         logger.exception("Gemini repo translation failed")
         return "⚠️ خطأ في الترجمة - Translation error occurred."
