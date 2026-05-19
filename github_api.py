@@ -102,6 +102,10 @@ def search_repos_by_query(query: str, max_results: int = 3) -> list[Repository]:
     Returns:
         A list of Repository objects.
     """
+    if not query or not query.strip():
+        logger.warning("Empty search query provided")
+        return []
+
     params = {
         "q": query,
         "sort": "stars",
@@ -110,17 +114,47 @@ def search_repos_by_query(query: str, max_results: int = 3) -> list[Repository]:
     }
 
     try:
+        logger.info("GitHub API request: q=%s", query)
         response = requests.get(
             GITHUB_SEARCH_URL,
             params=params,
             headers=_build_headers(),
             timeout=REQUEST_TIMEOUT,
         )
+        logger.info(
+            "GitHub API response: status=%d, url=%s",
+            response.status_code,
+            response.url,
+        )
+
+        if response.status_code == 403:
+            logger.error(
+                "GitHub API rate limit hit: %s",
+                response.json().get("message", "Unknown"),
+            )
+            return []
+
+        if response.status_code == 422:
+            logger.error(
+                "GitHub API validation error for query '%s': %s",
+                query,
+                response.text[:500],
+            )
+            return []
+
         response.raise_for_status()
         data = response.json()
 
+        total_count = data.get("total_count", 0)
+        items = data.get("items", [])
+        logger.info(
+            "GitHub search results: total_count=%d, items_returned=%d",
+            total_count,
+            len(items),
+        )
+
         repos: list[Repository] = []
-        for item in data.get("items", [])[:max_results]:
+        for item in items[:max_results]:
             repos.append(
                 Repository(
                     repo_id=item["id"],

@@ -121,14 +121,26 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
             logger.warning("Failed to send typing action")
 
         try:
-            # Extract GitHub search qualifiers from user description
+            # Step 1: Extract GitHub search qualifiers from user description
+            logger.info("[SEARCH] Step 1: Extracting qualifiers from: %s", user_text)
             search_query = extract_search_qualifiers(user_text)
-            logger.info("Extracted query: %s", search_query)
+            logger.info("[SEARCH] Step 1 result: query=%r", search_query)
 
-            # Search GitHub
+            if not search_query or not search_query.strip():
+                logger.warning("[SEARCH] Empty query after extraction, using raw text")
+                search_query = user_text
+
+            # Step 2: Search GitHub
+            logger.info("[SEARCH] Step 2: Searching GitHub for: %s", search_query)
             repos = search_repos_by_query(search_query, max_results=3)
+            logger.info("[SEARCH] Step 2 result: %d repos found", len(repos))
 
             if not repos:
+                logger.warning(
+                    "[SEARCH] No repos found for query=%r (original=%r)",
+                    search_query,
+                    user_text,
+                )
                 bot_instance.reply_to(
                     message,
                     "😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!",
