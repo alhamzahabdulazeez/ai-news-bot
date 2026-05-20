@@ -1,4 +1,4 @@
-"""Telegram AI News Bot — The Masterpiece Edition (Voice + Buttons + Iraqi AI)."""
+"""Telegram AI News Bot — The Masterpiece Edition (Voice + Buttons + Live README AI)."""
 
 from __future__ import annotations
 
@@ -93,21 +93,42 @@ def extract_english_keywords(arabic_text: str) -> tuple[Optional[str], Optional[
         return cleaned[:MAX_QUERY_LEN].strip(), None
     except Exception as exc: return None, str(exc)
 
-def explain_descriptions_iraqi(repos: list[dict]) -> dict[str, str]:
+def get_repo_readme(full_name: str) -> str:
+    """جلب الكتالوج الرسمي (README) مباشرة من الإنترنت لتجنب تخمين الذكاء الاصطناعي"""
+    url = f"https://api.github.com/repos/{full_name}/readme"
+    headers = {"Accept": "application/vnd.github.v3.raw", "User-Agent": "TelegramAINewsBot"}
+    if GITHUB_TOKEN: headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    try:
+        r = requests.get(url, headers=headers, timeout=5)
+        if r.ok: return r.text[:1500]
+    except: pass
+    return "لا توجد تفاصيل إضافية."
+
+def explain_descriptions_iraqi(repos: list[dict], user_query: str) -> dict[str, str]:
     if not repos or not _groq_client: return {}
-    lines_in = [f"{r.get('full_name')} :: {r.get('description')}" for r in repos]
+    
+    lines_in = []
+    for r in repos:
+        name = r.get('full_name')
+        desc = r.get('description') or 'لا يوجد وصف'
+        readme = get_repo_readme(name)
+        lines_in.append(f"اسم الأداة: {name}\nالوصف المبدئي: {desc}\nمقتطف من ملف README الرسمي من الإنترنت: {readme}\n---")
+        
     prompt = (
-        "أنت مساعد تقني ذكي يتكلم اللهجة العراقية البيضاء (بسيطة ومفهومة جداً).\n"
-        "اشرحلي ذني الأدوات التقنية من GitHub. شنو فائدة كل أداة؟ ليش أحتاجها؟\n"
-        "جاوبني بجملة واحدة مفيدة وواضحة لكل أداة. التزم بهذا التنسيق حصراً: \n"
+        f"المستخدم يبحث عن: '{user_query}'\n\n"
+        "أنت خبير تقني عراقي. مهمتك قراءة المعلومات الحقيقية التي تم سحبها الآن من الإنترنت للأدوات أدناه.\n"
+        "🚨 تحذير صارم: ممنوع التخمين أو التأليف! اقرأ (الوصف المبدئي) و(مقتطف README الرسمي) حصراً، واستخرج الفائدة الحقيقية للأداة بناءً عليها.\n"
+        "اشرح الفائدة بجملة واحدة مفيدة باللهجة العراقية البيضاء.\n"
+        "التزم بهذا التنسيق حصراً:\n"
         "اسم_الأداة :: الشرح باللهجة العراقية\n\n"
-        "القائمة:\n" + "\n".join(lines_in)
+        "البيانات المسحوبة من الإنترنت:\n" + "\n".join(lines_in)
     )
+    
     try:
         response = _groq_client.chat.completions.create(
             model="llama-3.1-8b-instant",
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.3, max_tokens=1024
+            temperature=0.1, max_tokens=1024
         )
         raw = response.choices[0].message.content.strip()
         results = {}
@@ -119,7 +140,6 @@ def explain_descriptions_iraqi(repos: list[dict]) -> dict[str, str]:
     except: return {}
 
 def transcribe_voice(audio_bytes: bytes) -> Optional[str]:
-    """تحويل البصمة الصوتية إلى نص باستخدام Whisper من Groq"""
     if not _groq_client: return None
     try:
         response = _groq_client.audio.transcriptions.create(
@@ -172,7 +192,7 @@ def cmd_start(message: telebot.types.Message) -> None:
     _safe_reply(
         message,
         "🤖 *يا هلا بيك! أني بوت الذكاء الاصطناعي*\n\n"
-        "🎙️ *جديد:* تكدر هسة تدزلي **بصمة صوتية** أو تكتبلي طلبك، وأني أدورلك على الأداة وأشرحها إلك بالعراقي!\n\n"
+        "🎙️ *جديد:* تكدر هسة تدزلي **بصمة صوتية** أو تكتبلي طلبك، وأني أدورلك على الأداة وأقرأ الكتالوج مالتها من الإنترنت وأشرحها إلك بالعراقي!\n\n"
         "مثال: `أريد بديل Devin`\n"
     )
 
@@ -186,7 +206,6 @@ def on_message(message: telebot.types.Message) -> None:
         bot.send_chat_action(message.chat.id, "typing")
         user_text = ""
         
-        # إذا دز المستخدم بصمة صوتية
         if message.content_type == 'voice':
             file_info = bot.get_file(message.voice.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
@@ -196,7 +215,7 @@ def on_message(message: telebot.types.Message) -> None:
                 _safe_reply(message, "⚠️ المعذرة، ما كدرت أسمع البصمة بوضوح. ممكن تكتبها كتابة؟", markdown=False)
                 return
             
-            _safe_reply(message, f"🎤 *سمعتك تكول:* `{user_text}`\n⏳ ثواني وأجيبلك الأداة...", markdown=True)
+            _safe_reply(message, f"🎤 *سمعتك تكول:* `{user_text}`\n⏳ ثواني وأسحبلك البيانات من الإنترنت...", markdown=True)
         else:
             user_text = message.text
 
@@ -219,7 +238,8 @@ def _handle_search(message: telebot.types.Message, user_text: str) -> None:
         _safe_reply(message, "😕 دورت وما لكيت شي، جرب توصفلي الأداة بكلمات ثانية.", markdown=False)
         return
 
-    explanations = explain_descriptions_iraqi(items)
+    # استدعاء دالة الشرح مع تمرير بحث المستخدم للذكاء الاصطناعي
+    explanations = explain_descriptions_iraqi(items, user_text)
 
     lines = [f"🔍 *لكيتلك هاي النتائج لطلبك:* `{_md_escape(user_text[:60])}`\n"]
     markup = InlineKeyboardMarkup(row_width=1)
@@ -229,18 +249,15 @@ def _handle_search(message: telebot.types.Message, user_text: str) -> None:
         stars     = repo.get("stargazers_count", 0)
         url       = repo.get("html_url", "")
         
-        smart_desc = explanations.get(repo.get("full_name", ""), "ماكو وصف متوفر حالياً.")
+        smart_desc = explanations.get(repo.get("full_name", ""), "ما كدرت أسحب معلومات كافية من الإنترنت.")
         
         lines.extend([
             f"*{i}. {full_name}* ⭐ {stars}",
             f"💡 *شلون تستفاد منها:* {smart_desc}\n",
         ])
-        # إضافة الزر الشفاف
-        btn_text = f"💻 فتح الأداة رقم {i} في GitHub"
-        markup.add(InlineKeyboardButton(text=btn_text, url=url))
+        markup.add(InlineKeyboardButton(text=f"💻 فتح الأداة رقم {i} في GitHub", url=url))
 
     _safe_reply(message, "\n".join(lines), markdown=True, reply_markup=markup)
-
 
 # ─────────────────────── Daily channel publisher ──────────────────────────
 def _daily_pipeline() -> None:
@@ -248,7 +265,8 @@ def _daily_pipeline() -> None:
     items, err = search_github_repos("topic:ai stars:>50", limit=4)
     if err or not items: return
 
-    explanations = explain_descriptions_iraqi(items)
+    # تمرير سياق القناة للذكاء الاصطناعي
+    explanations = explain_descriptions_iraqi(items, "أحدث أدوات الذكاء الاصطناعي المفيدة")
     lines = ["🛠️ *أدوات AI رهيبة وجديدة على GitHub:*", ""]
     markup = InlineKeyboardMarkup(row_width=1)
 
