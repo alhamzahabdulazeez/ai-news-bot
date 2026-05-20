@@ -1,33 +1,4 @@
-"""Telegram AI News Bot — bulletproof single-file production entry point.
-
-Architecture (designed to NEVER go silent on Hugging Face Spaces):
-
-    Main thread                    → Flask health server on :7860
-        │                            (blocks forever; keeps the HF container
-        │                             marked "Running" no matter what else
-        │                             happens in the worker threads)
-        │
-        ├── Daemon thread "poll-watchdog"
-        │      while True:
-        │          try:  bot.infinity_polling(...)
-        │          except: log full traceback
-        │          sleep(5 .. 60)   ← exponential backoff
-        │      Restarts polling after *any* exit — including the silent
-        │      ones that killed the previous version (409 Conflict, etc.).
-        │
-        └── APScheduler thread "scheduler"
-               24-hour interval job: daily channel publisher
-               (delegates to scheduler.py if importable; otherwise runs
-               an embedded mini-pipeline that posts top AI repos)
-
-Each layer is isolated. Polling can die and restart without affecting
-Flask. The scheduler can fail without killing polling. Flask is the last
-line of defence: as long as the main thread is alive, the container stays
-healthy, the HF Space stays "Running", and we always have a chance to
-recover. Every external call (Gemini, GitHub, Telegram) is fully guarded;
-on failure the user receives a polite Arabic message *with the exact
-English exception appended* so debugging is one Telegram screenshot away.
-"""
+"""Telegram AI News Bot — bulletproof single-file production entry point."""
 
 from __future__ import annotations
 
@@ -51,11 +22,9 @@ print("[BOOT] app.py module loading…", flush=True)
 
 # ─────────────────────────────── Configuration ────────────────────────────
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 CHAT_ID        = os.environ.get("CHAT_ID", "").strip()
 GITHUB_TOKEN   = os.environ.get("GITHUB_TOKEN", "").strip()
 HEALTH_PORT    = int(os.environ.get("PORT", "7860"))
-GEMINI_MODEL   = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 GITHUB_API_URL = "https://api.github.com/search/repositories"
 GITHUB_TIMEOUT = 30
@@ -77,32 +46,23 @@ logging.basicConfig(
 )
 log = logging.getLogger("ai-news-bot")
 
-# HF Spaces buffers stdout aggressively — force line-buffered flushes so we
-# can actually see what the bot is doing in the live log viewer.
 try:
-    sys.stdout.reconfigure(line_buffering=True)   # type: ignore[attr-defined]
-    sys.stderr.reconfigure(line_buffering=True)   # type: ignore[attr-defined]
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
 except Exception:
     pass
 
-# ─────────────────────────────── Gemini ───────────────────────────────────
-_gemini_lock: threading.Lock = threading.Lock()
-_gemini_model: Optional[genai.GenerativeModel] = None
-_gemini_ready: bool = False
-
-
+# ─────────────────────────────── AI (Groq) ───────────────────────────────────
 _groq_client = None
 
-def _init_gemini() -> None:
+def _init_ai() -> None:
     global _groq_client
     groq_key = os.environ.get("GROQ_API_KEY")
     if groq_key:
         _groq_client = Groq(api_key=groq_key)
-        log.info("Groq initialised successfully with Llama model!")
+        log.info("Groq initialised successfully with Llama 3.1!")
     else:
         log.error("GROQ_API_KEY is missing!")
-
-
 
 KEYWORD_PROMPT = (
     "You are a keyword extractor for the GitHub repository search API.\n"
@@ -118,59 +78,36 @@ KEYWORD_PROMPT = (
     "Output: AI audio source separation\n\n"
     "Input: \"أداة تحويل النص إلى صوت بالذكاء الاصطناعي\"\n"
     "Output: AI text to speech\n\n"
-    "Input: \"أداة لتحليل الصور بالذكاء الاصطناعي\"\n"
-    "Output: AI image analysis\n\n"
     "User Arabic input: {user_text}\n"
     "English keywords:"
 )
 
-
 def extract_english_keywords(
     arabic_text: str,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Convert Arabic → 2-4 English keywords via Gemini.
-
-    Returns:
-        (keywords, error_debug). On success error_debug is None and
-        keywords is a non-empty ASCII string. On failure keywords is
-        None and error_debug carries the *exact* English exception
-        message for the user-facing debug payload.
-    """
-    _init_gemini()
-    if not _gemini_ready or _gemini_model is None:
-        return None, "Gemini not initialised (missing key or init failed)"
+    _init_ai()
+    if not _groq_client:
+        return None, "Groq API client is not initialized (missing API key)"
 
     arabic_text = arabic_text.strip()[:MAX_USER_INPUT]
     prompt = KEYWORD_PROMPT.format(user_text=arabic_text)
 
     try:
-            Response = _groq_client.chat.completions.create(
-        model="llama-3.1-8b-instant",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.1,
-        max_tokens=40,
-        top_p=0.9
-    )
-    text = Response.choices[0].message.content
-
-            },
+        response = _groq_client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=40,
+            top_p=0.9
         )
+        raw_text = response.choices[0].message.content
     except Exception as exc:
-        log.exception("Gemini generate_content raised")
-        return None, f"Gemini API exception: {type(exc).__name__}: {exc}"
-
-    # response.text raises ValueError when the candidate was blocked by
-    # safety filters, and AttributeError on malformed responses.
-    try:
-        raw_text = (response.text or "").strip()
-    except Exception as exc:
-        log.warning("Gemini response.text inaccessible: %s", exc)
-        return None, f"Gemini blocked / empty: {type(exc).__name__}: {exc}"
+        log.exception("Groq API raised an exception")
+        return None, f"Groq API exception: {type(exc).__name__}: {exc}"
 
     if not raw_text:
-        return None, "Gemini returned empty text"
+        return None, "Groq returned empty text"
 
-    # Take the first non-empty line, strip markdown/quotes/leading labels
     first_line = next((ln for ln in raw_text.splitlines() if ln.strip()), "")
     cleaned = first_line.strip().strip("`*_").strip("\"'").strip()
     for prefix in ("Output:", "Keywords:", "output:", "keywords:"):
@@ -178,19 +115,16 @@ def extract_english_keywords(
             cleaned = cleaned[len(prefix):].strip()
 
     if not cleaned:
-        return None, f"Gemini output empty after cleaning: {raw_text!r}"
+        return None, f"Groq output empty after cleaning: {raw_text!r}"
     if not cleaned.isascii():
-        return None, f"Gemini output is not ASCII English: {cleaned!r}"
+        return None, f"Groq output is not ASCII English: {cleaned!r}"
     if len(cleaned) > MAX_QUERY_LEN:
         cleaned = cleaned[:MAX_QUERY_LEN].strip()
     return cleaned, None
-
-
 # ─────────────────────────────── GitHub ───────────────────────────────────
 def search_github_repos(
     query: str, limit: int = 3
 ) -> tuple[list[dict], Optional[str]]:
-    """Search GitHub repositories. Returns (items, error_debug)."""
     if not query.strip():
         return [], "empty query"
 
@@ -231,36 +165,22 @@ def search_github_repos(
 
     return (data.get("items") or [])[:limit], None
 
-
 # ─────────────────────────────── Telegram bot ─────────────────────────────
-# A single TeleBot instance is created at module load. With threaded=True
-# each update runs in its own worker so a slow Gemini call for one user
-# never blocks others. We allow the token to be empty here — we just won't
-# start polling if it is.
 bot = telebot.TeleBot(
-    # telebot >=4.x validates the token format (must contain a colon).
-    # Fall back to a colon-shaped dummy so the module still imports
-    # cleanly when the env var is missing — polling won't actually
-    # start in that case (see main()).
     TELEGRAM_TOKEN or "0:MISSING_TOKEN",
     parse_mode="Markdown",
     threaded=True,
     num_threads=4,
 )
 
-
 def _md_escape(text: str) -> str:
     for ch in ("_", "*", "`", "["):
         text = text.replace(ch, f"\\{ch}")
     return text
 
-
 def _safe_reply(
     message: telebot.types.Message, text: str, markdown: bool = True
 ) -> None:
-    """Reply to a message. Falls back to plain text on Markdown errors.
-    Catches and logs ALL exceptions — the polling thread MUST NOT die here.
-    """
     if len(text) > MAX_MESSAGE_LEN:
         text = text[: MAX_MESSAGE_LEN - 20] + "\n…(truncated)"
     if markdown:
@@ -273,7 +193,6 @@ def _safe_reply(
         bot.reply_to(message, text, parse_mode=None)
     except Exception:
         log.exception("reply_to failed (even as plain text)")
-
 
 def _safe_send(chat_id: int | str, text: str, markdown: bool = True) -> None:
     if len(text) > MAX_MESSAGE_LEN:
@@ -289,7 +208,6 @@ def _safe_send(chat_id: int | str, text: str, markdown: bool = True) -> None:
     except Exception:
         log.exception("send_message to %s failed", chat_id)
 
-
 @bot.message_handler(commands=["start"])
 def cmd_start(message: telebot.types.Message) -> None:
     _safe_reply(
@@ -300,7 +218,6 @@ def cmd_start(message: telebot.types.Message) -> None:
         "📰 *الأخبار اليومية:* تنرسل تلقائياً للقناة كل 24 ساعة.\n\n"
         "🆘 /help — المساعدة",
     )
-
 
 @bot.message_handler(commands=["help"])
 def cmd_help(message: telebot.types.Message) -> None:
@@ -313,42 +230,26 @@ def cmd_help(message: telebot.types.Message) -> None:
         "🔍 *للبحث:* أرسل وصف الأداة بالعربي مباشرة.",
     )
 
-
 @bot.message_handler(commands=["ping"])
 def cmd_ping(message: telebot.types.Message) -> None:
     _safe_reply(message, "✅ شغال!", markdown=False)
 
-
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def on_text(message: telebot.types.Message) -> None:
-    """Top-level guard around the search flow.
-
-    Wrapped so that NOTHING from the search flow — Gemini, GitHub,
-    Telegram, or pure-Python bugs — can ever poison the worker thread.
-    """
     try:
         _handle_search(message)
     except Exception as exc:
-        log.error(
-            "Unhandled exception in on_text:\n%s",
-            traceback.format_exc(limit=8),
-        )
+        log.error("Unhandled exception in on_text:\n%s", traceback.format_exc(limit=8))
         _safe_reply(
             message,
-            f"⚠️ صار خطأ غير متوقع. جرب مرة لخ.\n\n"
-            f"[Debug] {type(exc).__name__}: {exc}",
+            f"⚠️ صار خطأ غير متوقع. جرب مرة لخ.\n\n[Debug] {type(exc).__name__}: {exc}",
             markdown=False,
         )
-
 
 def _handle_search(message: telebot.types.Message) -> None:
     user_text = (message.text or "").strip()
     if len(user_text) < 3:
-        _safe_reply(
-            message,
-            "⚠️ ابعث وصف أطول للأداة (3 أحرف على الأقل).",
-            markdown=False,
-        )
+        _safe_reply(message, "⚠️ ابعث وصف أطول للأداة (3 أحرف على الأقل).", markdown=False)
         return
 
     user_id = message.from_user.id if message.from_user else "?"
@@ -359,39 +260,32 @@ def _handle_search(message: telebot.types.Message) -> None:
     except Exception:
         pass
 
-    # ── Step 1: Arabic → English keywords via Gemini
     keywords, err = extract_english_keywords(user_text)
     if not keywords:
         _safe_reply(
             message,
-            "⚠️ ما كدرت أحول وصفك لكلمات بحث إنجليزية. جرب وصف ثاني.\n\n"
-            f"[Debug] {err}",
+            f"⚠️ ما كدرت أحول وصفك لكلمات بحث إنجليزية. جرب وصف ثاني.\n\n[Debug] {err}",
             markdown=False,
         )
         return
-    log.info("Gemini keywords for user=%s: %r", user_id, keywords)
+    log.info("Groq keywords for user=%s: %r", user_id, keywords)
 
-    # ── Step 2: GitHub search using the English keywords
     items, err = search_github_repos(keywords, limit=MAX_REPOS_PER_REPLY)
     if err:
         _safe_reply(
             message,
-            "⚠️ خطأ بالاتصال بـ GitHub API.\n\n"
-            f"[Debug] keywords={keywords}\n"
-            f"[Debug] {err}",
+            f"⚠️ خطأ بالاتصال بـ GitHub API.\n\n[Debug] keywords={keywords}\n[Debug] {err}",
             markdown=False,
         )
         return
     if not items:
         _safe_reply(
             message,
-            "😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!\n\n"
-            f"[Debug] keywords={keywords}",
+            f"😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!\n\n[Debug] keywords={keywords}",
             markdown=False,
         )
         return
 
-    # ── Step 3: Format the top results in Iraqi-friendly Arabic
     lines = [
         f"🔍 *نتائج البحث عن:* `{_md_escape(user_text[:60])}`",
         f"🧠 *الكلمات المستخدمة:* `{_md_escape(keywords)}`",
@@ -406,7 +300,7 @@ def _handle_search(message: telebot.types.Message) -> None:
         language  = _md_escape(repo.get("language") or "—")
         url       = repo.get("html_url", "")
         lines.extend([
-            f"*{i}. {full_name}*  ⭐ {stars}",
+            f"*{i}. {full_name}* ⭐ {stars}",
             f"📝 {_md_escape(desc)}",
             f"💻 `{language}`",
             f"🔗 {url}",
@@ -415,17 +309,8 @@ def _handle_search(message: telebot.types.Message) -> None:
 
     _safe_reply(message, "\n".join(lines), markdown=True)
     log.info("Sent %d results to user=%s", len(items), user_id)
-
-
 # ─────────────────────── Daily channel publisher ──────────────────────────
 def _daily_pipeline() -> None:
-    """Daily channel publisher with a hard outer guard.
-
-    Prefers the richer pipeline in scheduler.py (RSS + GitHub + state
-    tracking). Falls back to an embedded mini-pipeline if that module
-    is unavailable or itself crashes — guaranteeing the channel still
-    gets a daily post.
-    """
     try:
         from scheduler import _run_daily_pipeline as rich_pipeline  # type: ignore
         log.info("Running rich daily pipeline from scheduler.py")
@@ -454,16 +339,14 @@ def _daily_pipeline() -> None:
             desc = desc[:MAX_DESC_LEN] + "…"
         url = repo.get("html_url", "")
         parts.extend([
-            f"*{i}. {full_name}*  ⭐ {stars}",
+            f"*{i}. {full_name}* ⭐ {stars}",
             f"📝 {_md_escape(desc)}",
             f"🔗 {url}",
             "",
         ])
     _safe_send(CHAT_ID, "\n".join(parts))
 
-
 def start_scheduler() -> Optional[BackgroundScheduler]:
-    """Start the APScheduler in a daemon thread."""
     try:
         sched = BackgroundScheduler(daemon=True, timezone="UTC")
         sched.add_job(
@@ -472,11 +355,10 @@ def start_scheduler() -> Optional[BackgroundScheduler]:
             hours=24,
             id="daily_pipeline",
             replace_existing=True,
-            max_instances=1,        # no overlap if one run runs long
-            coalesce=True,          # don't pile up missed runs
+            max_instances=1,
+            coalesce=True,
             misfire_grace_time=3600,
         )
-        # First post 60s after boot so the bot is fully ready first
         sched.add_job(
             _daily_pipeline,
             trigger="date",
@@ -485,32 +367,18 @@ def start_scheduler() -> Optional[BackgroundScheduler]:
             replace_existing=True,
         )
         sched.start()
-        log.info(
-            "APScheduler started: daily pipeline every 24h "
-            "(+ initial run in 60s)"
-        )
+        log.info("APScheduler started: daily pipeline every 24h (+ initial run in 60s)")
         return sched
     except Exception:
         log.exception("APScheduler failed to start — continuing without it")
         return None
 
-
 # ─────────────────────── Polling watchdog ─────────────────────────────────
 def polling_watchdog() -> None:
-    """Run telebot polling forever. Restart on any exit.
-
-    telebot.infinity_polling() already retries on transient HTTPS errors,
-    but it CAN exit silently — most commonly on a 409 Conflict from a
-    duplicate bot instance (e.g. when HF Spaces redeploys without first
-    killing the old container). This outer `while True` loop catches
-    that silent-return case AND any uncaught exception, then restarts
-    with exponential backoff capped at 60s.
-    """
     log.info("Polling watchdog starting")
     backoff = POLL_BACKOFF
     while True:
         try:
-            # Each restart: clear any stale webhook so getUpdates works
             try:
                 bot.remove_webhook()
             except Exception as exc:
@@ -523,38 +391,28 @@ def polling_watchdog() -> None:
                 logger_level=logging.WARNING,
                 restart_on_change=False,
             )
-            log.warning(
-                "infinity_polling returned without exception (likely a 409 "
-                "Conflict). Restarting in %ds.",
-                backoff,
-            )
+            log.warning("infinity_polling returned without exception. Restarting in %ds.", backoff)
         except Exception:
             log.exception("Polling crashed — restarting in %ds", backoff)
 
         time.sleep(backoff)
         backoff = min(backoff * 2, 60)
 
-
 # ─────────────────────── Flask health server ──────────────────────────────
 flask_app = Flask("ai-news-bot-health")
-
 
 @flask_app.route("/")
 @flask_app.route("/health")
 def _health() -> tuple[str, int]:
     return "Bot is Running", 200
 
-
 def _silence_flask_logs() -> None:
-    """HF Spaces hits / every ~10s — we don't need that in our logs."""
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-
 
 # ─────────────────────────────── Boot ─────────────────────────────────────
 def _log_env() -> None:
-    for var in ("TELEGRAM_TOKEN", "GEMINI_API_KEY", "CHAT_ID", "GITHUB_TOKEN"):
+    for var in ("TELEGRAM_TOKEN", "GROQ_API_KEY", "CHAT_ID", "GITHUB_TOKEN"):
         log.info("  %s = %s", var, "SET" if os.environ.get(var) else "MISSING")
-
 
 def main() -> None:
     log.info("=" * 60)
@@ -562,7 +420,7 @@ def main() -> None:
     log.info("=" * 60)
     _log_env()
     _silence_flask_logs()
-    _init_gemini()
+    _init_ai()
 
     if TELEGRAM_TOKEN:
         threading.Thread(
@@ -576,8 +434,6 @@ def main() -> None:
     start_scheduler()
 
     log.info("Flask health server listening on 0.0.0.0:%d", HEALTH_PORT)
-    # Flask is the *main thread*. As long as it runs the container stays
-    # up; daemon threads (polling + scheduler) live underneath it.
     flask_app.run(
         host="0.0.0.0",
         port=HEALTH_PORT,
@@ -585,7 +441,6 @@ def main() -> None:
         use_reloader=False,
         threaded=True,
     )
-
 
 if __name__ == "__main__":
     main()
