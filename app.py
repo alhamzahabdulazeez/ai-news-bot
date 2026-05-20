@@ -41,7 +41,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import quote
 
-import google.generativeai as genai
+from groq import Groq
 import requests
 import telebot
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -91,26 +91,17 @@ _gemini_model: Optional[genai.GenerativeModel] = None
 _gemini_ready: bool = False
 
 
+_groq_client = None
+
 def _init_gemini() -> None:
-    """Configure the Gemini client exactly once, in a thread-safe way."""
-    global _gemini_model, _gemini_ready
-    if _gemini_ready:
-        return
-    with _gemini_lock:
-        if _gemini_ready:
-            return
-        if not GEMINI_API_KEY:
-            log.error("GEMINI_API_KEY missing — Gemini disabled")
-            return
-        try:
-            genai.configure(api_key=GEMINI_API_KEY)
+    global _groq_client
+    groq_key = os.environ.get("GROQ_API_KEY")
+    if groq_key:
+        _groq_client = Groq(api_key=groq_key)
+        log.info("Groq initialised successfully with Llama model!")
+    else:
+        log.error("GROQ_API_KEY is missing!")
 
-
-            _gemini_model = genai.GenerativeModel(GEMINI_MODEL)
-            _gemini_ready = True
-            log.info("Gemini initialised: model=%s", GEMINI_MODEL)
-        except Exception:
-            log.exception("Gemini init failed")
 
 
 KEYWORD_PROMPT = (
@@ -153,12 +144,15 @@ def extract_english_keywords(
     prompt = KEYWORD_PROMPT.format(user_text=arabic_text)
 
     try:
-        response = _gemini_model.generate_content(
-            prompt,
-            generation_config={
-                "temperature": 0.1,
-                "max_output_tokens": 40,
-                "top_p": 0.9,
+            Response = _groq_client.chat.completions.create(
+        model="llama-3.1-8b-instant",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.1,
+        max_tokens=40,
+        top_p=0.9
+    )
+    text = Response.choices[0].message.content
+
             },
         )
     except Exception as exc:
