@@ -103,7 +103,8 @@ def _init_gemini() -> None:
             log.error("GEMINI_API_KEY missing — Gemini disabled")
             return
         try:
-            genai.configure(api_key=GEMINI_API_KEY, transport='rest')
+            genai.configure(api_key=GEMINI_API_KEY)
+
 
             _gemini_model = genai.GenerativeModel(GEMINI_MODEL)
             _gemini_ready = True
