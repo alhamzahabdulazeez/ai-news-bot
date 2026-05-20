@@ -1,4 +1,4 @@
-"""Telegram AI News Bot — bulletproof single-file production entry point."""
+"""Telegram AI News Bot — The Masterpiece Edition (Voice + Buttons + Iraqi AI)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from urllib.parse import quote
 from groq import Groq
 import requests
 import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask
 
@@ -60,40 +61,24 @@ def _init_ai() -> None:
     groq_key = os.environ.get("GROQ_API_KEY")
     if groq_key:
         _groq_client = Groq(api_key=groq_key)
-        log.info("Groq initialised successfully with Llama 3.1!")
+        log.info("Groq initialised successfully with Llama 3.1 & Whisper!")
     else:
         log.error("GROQ_API_KEY is missing!")
 
 KEYWORD_PROMPT = (
-    "You are a keyword extractor for the GitHub repository search API.\n"
-    "Convert the user's Arabic tool description into 2-4 ENGLISH keywords "
-    "suitable for searching GitHub repositories. Output ONLY the keywords, "
-    "separated by spaces. STRICT rules:\n"
-    "1. English ASCII letters and digits only. Never echo the Arabic input.\n"
-    "2. No markdown, no quotes, no punctuation other than spaces.\n"
+    "You are a keyword extractor for the GitHub search API.\n"
+    "Convert the user's Arabic/Iraqi tool description into 2-4 ENGLISH keywords.\n"
+    "Output ONLY the keywords, separated by spaces. STRICT rules:\n"
+    "1. English ASCII letters/digits only.\n"
+    "2. No markdown, no quotes.\n"
     "3. No preamble.\n"
-    "4. Maximum 60 characters total.\n\n"
-    "User Arabic input: {user_text}\n"
+    "User input: {user_text}\n"
     "English keywords:"
-)
-
-EXPLAIN_PROMPT = (
-    "أنت خبير تقني تشرح أدوات وبرمجيات الذكاء الاصطناعي بطريقة مبسطة وعملية.\n"
-    "سأعطيك قائمة بأدوات من GitHub مع وصفها الإنجليزي.\n"
-    "المطلوب: اشرح فائدة كل أداة (ماذا تفعل وكيف يستفيد منها المستخدم؟) بلغة عربية واضحة ومفهومة (ليست ترجمة حرفية).\n"
-    "يجب أن يكون الشرح مختصراً ومباشراً.\n"
-    "أخرج ردك حصراً بهذا التنسيق (اسم الأداة ثم :: ثم الشرح بالعربي):\n\n"
-    "ID1:: الشرح بالعربي هنا\n"
-    "ID2:: الشرح بالعربي هنا\n\n"
-    "الأدوات:\n"
-    "{repos_text}"
 )
 
 def extract_english_keywords(arabic_text: str) -> tuple[Optional[str], Optional[str]]:
     _init_ai()
-    if not _groq_client:
-        return None, "Groq API client missing"
-
+    if not _groq_client: return None, "Groq API client missing"
     prompt = KEYWORD_PROMPT.format(user_text=arabic_text.strip()[:MAX_USER_INPUT])
     try:
         response = _groq_client.chat.completions.create(
@@ -106,275 +91,213 @@ def extract_english_keywords(arabic_text: str) -> tuple[Optional[str], Optional[
         for prefix in ("Output:", "Keywords:"):
             if cleaned.startswith(prefix): cleaned = cleaned[len(prefix):].strip()
         return cleaned[:MAX_QUERY_LEN].strip(), None
-    except Exception as exc:
-        return None, str(exc)
+    except Exception as exc: return None, str(exc)
 
-def explain_descriptions(repos: list[dict]) -> dict[str, str]:
+def explain_descriptions_iraqi(repos: list[dict]) -> dict[str, str]:
     if not repos or not _groq_client: return {}
-    
-    lines_in = []
-    for r in repos:
-        name = r.get("full_name", "")
-        desc = r.get("description", "") or "No description"
-        lines_in.append(f"{name} | DESC: {desc}")
-        
-    prompt = EXPLAIN_PROMPT.format(repos_text="\n".join(lines_in))
-    
+    lines_in = [f"{r.get('full_name')} :: {r.get('description')}" for r in repos]
+    prompt = (
+        "أنت مساعد تقني ذكي يتكلم اللهجة العراقية البيضاء (بسيطة ومفهومة جداً).\n"
+        "اشرحلي ذني الأدوات التقنية من GitHub. شنو فائدة كل أداة؟ ليش أحتاجها؟\n"
+        "جاوبني بجملة واحدة مفيدة وواضحة لكل أداة. التزم بهذا التنسيق حصراً: \n"
+        "اسم_الأداة :: الشرح باللهجة العراقية\n\n"
+        "القائمة:\n" + "\n".join(lines_in)
+    )
     try:
         response = _groq_client.chat.completions.create(
             model="llama-3.1-8b-instant",
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.2, max_tokens=1024
+            temperature=0.3, max_tokens=1024
         )
         raw = response.choices[0].message.content.strip()
-        explanations = {}
+        results = {}
         for line in raw.splitlines():
             if "::" in line:
                 k, v = line.split("::", 1)
-                explanations[k.strip()] = v.strip()
-        return explanations
+                results[k.strip()] = v.strip().strip("`*_\"'")
+        return results
+    except: return {}
+
+def transcribe_voice(audio_bytes: bytes) -> Optional[str]:
+    """تحويل البصمة الصوتية إلى نص باستخدام Whisper من Groq"""
+    if not _groq_client: return None
+    try:
+        response = _groq_client.audio.transcriptions.create(
+            file=("voice.ogg", audio_bytes),
+            model="whisper-large-v3",
+        )
+        return response.text.strip()
     except Exception as exc:
-        log.error("Explanation failed: %s", exc)
-        return {}
+        log.error("Whisper voice error: %s", exc)
+        return None
 # ─────────────────────────────── GitHub ───────────────────────────────────
-def search_github_repos(
-    query: str, limit: int = 3
-) -> tuple[list[dict], Optional[str]]:
-    if not query.strip():
-        return [], "empty query"
-
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "TelegramAINewsBot/1.0",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if GITHUB_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
-
+def search_github_repos(query: str, limit: int = 3) -> tuple[list[dict], Optional[str]]:
+    if not query.strip(): return [], "empty query"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "TelegramAINewsBot"}
+    if GITHUB_TOKEN: headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
     url = f"{GITHUB_API_URL}?q={quote(query)}&sort=stars&order=desc&per_page={limit}"
-    
     try:
         r = requests.get(url, headers=headers, timeout=GITHUB_TIMEOUT)
-    except requests.RequestException as exc:
-        return [], f"GitHub network error: {exc}"
-
-    if not r.ok:
-        return [], f"GitHub HTTP {r.status_code}: {r.text[:160]}"
-
-    try:
+        if not r.ok: return [], f"HTTP {r.status_code}"
         return (r.json().get("items") or [])[:limit], None
-    except Exception as exc:
-        return [], f"GitHub JSON parse error: {exc}"
+    except Exception as exc: return [], str(exc)
 
 # ─────────────────────────────── Telegram bot ─────────────────────────────
 bot = telebot.TeleBot(
-    TELEGRAM_TOKEN or "0:MISSING_TOKEN",
-    parse_mode="Markdown",
-    threaded=True,
-    num_threads=4,
+    TELEGRAM_TOKEN or "0:MISSING_TOKEN", parse_mode="Markdown", threaded=True, num_threads=4
 )
 
 def _md_escape(text: str) -> str:
-    for ch in ("_", "*", "`", "["):
-        text = text.replace(ch, f"\\{ch}")
+    for ch in ("_", "*", "`", "["): text = text.replace(ch, f"\\{ch}")
     return text
 
-def _safe_reply(message: telebot.types.Message, text: str, markdown: bool = True) -> None:
+def _safe_reply(message, text: str, markdown: bool = True, reply_markup=None) -> None:
     if len(text) > MAX_MESSAGE_LEN: text = text[: MAX_MESSAGE_LEN - 20] + "\n…(truncated)"
-    if markdown:
-        try:
-            bot.reply_to(message, text, parse_mode="Markdown")
-            return
-        except Exception as exc:
-            log.warning("Markdown reply failed (%s) — retrying as plain", exc)
     try:
-        bot.reply_to(message, text, parse_mode=None)
+        bot.reply_to(message, text, parse_mode="Markdown" if markdown else None, reply_markup=reply_markup)
     except Exception:
-        pass
+        try: bot.reply_to(message, text, parse_mode=None, reply_markup=reply_markup)
+        except: pass
 
-def _safe_send(chat_id: int | str, text: str, markdown: bool = True) -> None:
+def _safe_send(chat_id, text: str, markdown: bool = True, reply_markup=None) -> None:
     if len(text) > MAX_MESSAGE_LEN: text = text[: MAX_MESSAGE_LEN - 20] + "\n…(truncated)"
-    if markdown:
-        try:
-            bot.send_message(chat_id, text, parse_mode="Markdown")
-            return
-        except Exception:
-            pass
     try:
-        bot.send_message(chat_id, text, parse_mode=None)
+        bot.send_message(chat_id, text, parse_mode="Markdown" if markdown else None, reply_markup=reply_markup)
     except Exception:
-        pass
+        try: bot.send_message(chat_id, text, parse_mode=None, reply_markup=reply_markup)
+        except: pass
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message: telebot.types.Message) -> None:
     _safe_reply(
         message,
-        "🤖 *مرحبا! أني بوت أخبار وأدوات الذكاء الاصطناعي*\n\n"
-        "🔍 *للبحث:* أرسلّي وصف الأداة اللي تريدها بالعربي، وأني أبحثلك بـ GitHub وأشرحلك فائدتها.\n"
-        "مثال: `أريد بديل Devin`\n\n"
-        "📰 *الأدوات اليومية:* تنرسل للقناة كل 24 ساعة مع شرح عربي كامل."
+        "🤖 *يا هلا بيك! أني بوت الذكاء الاصطناعي*\n\n"
+        "🎙️ *جديد:* تكدر هسة تدزلي **بصمة صوتية** أو تكتبلي طلبك، وأني أدورلك على الأداة وأشرحها إلك بالعراقي!\n\n"
+        "مثال: `أريد بديل Devin`\n"
     )
 
 @bot.message_handler(commands=["ping"])
 def cmd_ping(message: telebot.types.Message) -> None:
-    _safe_reply(message, "✅ شغال وجاهز!", markdown=False)
+    _safe_reply(message, "✅ شغال طيارة!", markdown=False)
 
-@bot.message_handler(func=lambda m: True, content_types=["text"])
-def on_text(message: telebot.types.Message) -> None:
+@bot.message_handler(func=lambda m: True, content_types=["text", "voice"])
+def on_message(message: telebot.types.Message) -> None:
     try:
-        _handle_search(message)
+        bot.send_chat_action(message.chat.id, "typing")
+        user_text = ""
+        
+        # إذا دز المستخدم بصمة صوتية
+        if message.content_type == 'voice':
+            file_info = bot.get_file(message.voice.file_id)
+            downloaded_file = bot.download_file(file_info.file_path)
+            user_text = transcribe_voice(downloaded_file)
+            
+            if not user_text:
+                _safe_reply(message, "⚠️ المعذرة، ما كدرت أسمع البصمة بوضوح. ممكن تكتبها كتابة؟", markdown=False)
+                return
+            
+            _safe_reply(message, f"🎤 *سمعتك تكول:* `{user_text}`\n⏳ ثواني وأجيبلك الأداة...", markdown=True)
+        else:
+            user_text = message.text
+
+        _handle_search(message, user_text)
     except Exception as exc:
-        _safe_reply(message, f"⚠️ صار خطأ غير متوقع.\n[Debug] {exc}", markdown=False)
-
-def _handle_search(message: telebot.types.Message) -> None:
-    user_text = (message.text or "").strip()
+        _safe_reply(message, f"⚠️ صار خطأ.\n[Debug] {exc}", markdown=False)
+def _handle_search(message: telebot.types.Message, user_text: str) -> None:
+    user_text = user_text.strip()
     if len(user_text) < 3:
-        _safe_reply(message, "⚠️ ابعث وصف أطول للأداة.", markdown=False)
+        _safe_reply(message, "⚠️ تدلل، بس أكتبلي وصف أوضح حتى أفهمك.", markdown=False)
         return
-
-    try: bot.send_chat_action(message.chat.id, "typing")
-    except Exception: pass
 
     keywords, err = extract_english_keywords(user_text)
     if not keywords:
-        _safe_reply(message, f"⚠️ ما كدرت أحول وصفك لكلمات بحث.\n[Debug] {err}", markdown=False)
+        _safe_reply(message, "⚠️ ما كدرت أفهم طلبك، حاول توصفلي الأداة بغير طريقة.", markdown=False)
         return
 
     items, err = search_github_repos(keywords, limit=MAX_REPOS_PER_REPLY)
     if err or not items:
-        _safe_reply(message, f"😕 ما لكيت نتائج لهذا البحث.\n[Debug] keywords={keywords}", markdown=False)
+        _safe_reply(message, "😕 دورت وما لكيت شي، جرب توصفلي الأداة بكلمات ثانية.", markdown=False)
         return
 
-    # >>> الذكاء الاصطناعي يشرح الأدوات هنا <<<
-    explanations = explain_descriptions(items)
+    explanations = explain_descriptions_iraqi(items)
 
-    lines = [
-        f"🔍 *نتائج البحث عن:* `{_md_escape(user_text[:60])}`",
-        f"🧠 *الكلمات المستخدمة:* `{_md_escape(keywords)}`",
-        "",
-    ]
+    lines = [f"🔍 *لكيتلك هاي النتائج لطلبك:* `{_md_escape(user_text[:60])}`\n"]
+    markup = InlineKeyboardMarkup(row_width=1)
+
     for i, repo in enumerate(items, 1):
         full_name = _md_escape(repo.get("full_name") or "?")
         stars     = repo.get("stargazers_count", 0)
         url       = repo.get("html_url", "")
         
-        # اختيار الشرح الذكي (أو الوصف الأصلي كبديل)
-        raw_name = repo.get("full_name", "")
-        smart_desc = explanations.get(raw_name)
+        smart_desc = explanations.get(repo.get("full_name", ""), "ماكو وصف متوفر حالياً.")
         
-        if smart_desc:
-            desc = f"💡 *الفائدة:* {_md_escape(smart_desc)}"
-        else:
-            fallback = (repo.get("description") or "بدون وصف.").strip()
-            desc = f"📝 {_md_escape(fallback[:MAX_DESC_LEN])}"
-
         lines.extend([
             f"*{i}. {full_name}* ⭐ {stars}",
-            desc,
-            f"🔗 {url}",
-            "",
+            f"💡 *شلون تستفاد منها:* {smart_desc}\n",
         ])
+        # إضافة الزر الشفاف
+        btn_text = f"💻 فتح الأداة رقم {i} في GitHub"
+        markup.add(InlineKeyboardButton(text=btn_text, url=url))
 
-    _safe_reply(message, "\n".join(lines), markdown=True)
+    _safe_reply(message, "\n".join(lines), markdown=True, reply_markup=markup)
+
+
 # ─────────────────────── Daily channel publisher ──────────────────────────
 def _daily_pipeline() -> None:
-    if not CHAT_ID:
-        log.warning("CHAT_ID missing — skipping daily channel post")
-        return
+    if not CHAT_ID: return
+    items, err = search_github_repos("topic:ai stars:>50", limit=4)
+    if err or not items: return
 
-    # جلب أفضل وأحدث 5 أدوات ذكاء اصطناعي
-    items, err = search_github_repos("topic:ai stars:>50", limit=5)
-    if err or not items:
-        log.warning("Daily pipeline: no items (err=%s)", err)
-        return
+    explanations = explain_descriptions_iraqi(items)
+    lines = ["🛠️ *أدوات AI رهيبة وجديدة على GitHub:*", ""]
+    markup = InlineKeyboardMarkup(row_width=1)
 
-    # >>> الذكاء الاصطناعي يشرح الأدوات للقناة هنا <<<
-    explanations = explain_descriptions(items)
-
-    parts = ["🛠️ *أدوات AI مميزة ومفيدة على GitHub:*", ""]
     for i, repo in enumerate(items, 1):
         full_name = _md_escape(repo.get("full_name", "?"))
         stars     = repo.get("stargazers_count", 0)
         url       = repo.get("html_url", "")
         
-        raw_name = repo.get("full_name", "")
-        smart_desc = explanations.get(raw_name)
+        smart_desc = explanations.get(repo.get("full_name", ""), "بدون وصف.")
         
-        if smart_desc:
-            desc = f"💡 *فائدتها:* {_md_escape(smart_desc)}"
-        else:
-            fallback = (repo.get("description") or "بدون وصف.").strip()
-            desc = f"📝 {_md_escape(fallback[:MAX_DESC_LEN])}"
-
-        parts.extend([
+        lines.extend([
             f"*{i}. {full_name}* ⭐ {stars}",
-            desc,
-            f"🔗 {url}",
-            "",
+            f"💡 *شلون تستفاد منها:* {smart_desc}\n",
         ])
-    _safe_send(CHAT_ID, "\n".join(parts))
+        markup.add(InlineKeyboardButton(text=f"🔗 رابط أداة {repo.get('name')}", url=url))
+
+    _safe_send(CHAT_ID, "\n".join(lines), markdown=True, reply_markup=markup)
 
 def start_scheduler() -> Optional[BackgroundScheduler]:
     try:
         sched = BackgroundScheduler(daemon=True, timezone="UTC")
-        sched.add_job(
-            _daily_pipeline,
-            trigger="interval",
-            hours=24,
-            id="daily_pipeline",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=3600,
-        )
-        sched.add_job(
-            _daily_pipeline,
-            trigger="date",
-            run_date=datetime.now(tz=timezone.utc) + timedelta(seconds=60),
-            id="initial_run",
-            replace_existing=True,
-        )
+        sched.add_job(_daily_pipeline, trigger="interval", hours=24, replace_existing=True)
+        sched.add_job(_daily_pipeline, trigger="date", run_date=datetime.now(tz=timezone.utc) + timedelta(seconds=60))
         sched.start()
-        log.info("APScheduler started: daily pipeline every 24h (+ initial run in 60s)")
+        log.info("APScheduler started")
         return sched
-    except Exception:
-        log.exception("APScheduler failed to start")
-        return None
+    except Exception: return None
 
-# ─────────────────────── Polling watchdog ─────────────────────────────────
+# ─────────────────────── Polling watchdog & Flask ─────────────────────────
 def polling_watchdog() -> None:
     backoff = POLL_BACKOFF
     while True:
         try:
             try: bot.remove_webhook()
             except Exception: pass
-            
-            bot.infinity_polling(
-                timeout=POLL_TIMEOUT,
-                long_polling_timeout=POLL_TIMEOUT,
-                logger_level=logging.WARNING,
-                restart_on_change=False,
-            )
-        except Exception:
-            pass
+            bot.infinity_polling(timeout=POLL_TIMEOUT, long_polling_timeout=POLL_TIMEOUT, logger_level=logging.WARNING)
+        except Exception: pass
         time.sleep(backoff)
         backoff = min(backoff * 2, 60)
 
-# ─────────────────────── Flask health server ──────────────────────────────
 flask_app = Flask("ai-news-bot-health")
-
 @flask_app.route("/")
 @flask_app.route("/health")
 def _health() -> tuple[str, int]: return "Bot is Running", 200
 
-# ─────────────────────────────── Boot ─────────────────────────────────────
 def main() -> None:
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     _init_ai()
-
-    if TELEGRAM_TOKEN:
-        threading.Thread(target=polling_watchdog, daemon=True).start()
-        
+    if TELEGRAM_TOKEN: threading.Thread(target=polling_watchdog, daemon=True).start()
     start_scheduler()
     flask_app.run(host="0.0.0.0", port=HEALTH_PORT, debug=False, use_reloader=False, threaded=True)
 
