@@ -41,7 +41,6 @@ def _add_mem(uid, role, content):
     m = _get_mem(uid)
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
-
 # ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 
 def read_web(url):
@@ -101,7 +100,6 @@ def debate_idea(idea):
 def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
     return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني جدولاً احترافياً بالماركداون ورأيك النهائي ونصيحتك.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
-
 # ─────────────────────────────── واجهة التليكرام ─────────────────────────────
 
 def setup_menu():
@@ -167,7 +165,6 @@ def handle_incoming_files(msg):
         bot.reply_to(msg, ans)
     except Exception as e: 
         bot.reply_to(msg, f"⚠️ واجهت مشكلة بقراءة الملف: {e}")
-
 # ─────────────────────────────── معالجة الرسائل والأوضاع ──────────────────────
 
 @bot.message_handler(content_types=['text', 'voice'])
