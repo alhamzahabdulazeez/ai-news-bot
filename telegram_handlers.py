@@ -1,12 +1,15 @@
 """Telegram bot handlers for on-demand search and user interaction.
 
 Handles incoming Telegram messages and provides real-time GitHub tool
-search with Iraqi Arabic translation.
+search with Iraqi Arabic translation, plus full repository code fetching.
 """
 
 import logging
 import os
 import time
+import io
+import re
+import requests
 
 import telebot
 
@@ -23,14 +26,7 @@ bot: telebot.TeleBot | None = None
 
 
 def _escape_markdown(text: str) -> str:
-    """Escape Telegram Markdown V1 special characters.
-
-    Args:
-        text: Raw string that may contain Markdown characters.
-
-    Returns:
-        Escaped string safe for Telegram Markdown V1 parse mode.
-    """
+    """Escape Telegram Markdown V1 special characters."""
     for ch in ("_", "*", "`", "["):
         text = text.replace(ch, f"\\{ch}")
     return text
@@ -43,18 +39,7 @@ def _safe_reply(
     *,
     use_markdown: bool = True,
 ) -> None:
-    """Send a reply that never raises exceptions.
-
-    First tries with Markdown; if Telegram rejects the formatting,
-    retries with plain text. Any remaining error is logged and
-    swallowed — the bot must never crash from a failed reply.
-
-    Args:
-        bot_instance: The TeleBot instance.
-        message: The original user message to reply to.
-        text: Reply text.
-        use_markdown: Whether to try Markdown first.
-    """
+    """Send a reply that never raises exceptions."""
     if use_markdown:
         try:
             bot_instance.reply_to(message, text, parse_mode="Markdown")
@@ -75,17 +60,7 @@ def _safe_send(
     *,
     use_markdown: bool = True,
 ) -> bool:
-    """Send a message that never raises exceptions.
-
-    Args:
-        bot_instance: The TeleBot instance.
-        chat_id: Telegram chat ID.
-        text: Message text.
-        use_markdown: Whether to try Markdown first.
-
-    Returns:
-        True if the message was sent successfully.
-    """
+    """Send a message that never raises exceptions."""
     if use_markdown:
         try:
             bot_instance.send_message(chat_id, text, parse_mode="Markdown")
@@ -102,14 +77,7 @@ def _safe_send(
 
 
 def get_bot() -> telebot.TeleBot:
-    """Get or create the Telegram bot instance.
-
-    Returns:
-        Configured TeleBot instance.
-
-    Raises:
-        RuntimeError: If TELEGRAM_TOKEN is not set.
-    """
+    """Get or create the Telegram bot instance."""
     global bot  # noqa: PLW0603
     if bot is None:
         if not TELEGRAM_TOKEN:
@@ -120,11 +88,7 @@ def get_bot() -> telebot.TeleBot:
 
 
 def _register_handlers(bot_instance: telebot.TeleBot) -> None:
-    """Register all message handlers on the bot instance.
-
-    Args:
-        bot_instance: The TeleBot instance to register handlers on.
-    """
+    """Register all message handlers on the bot instance."""
 
     @bot_instance.message_handler(
         commands=["start"], chat_types=["private", "group", "supergroup"]
@@ -133,11 +97,10 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         welcome_text = (
             "🤖 *مرحبا! أني بوت أخبار الذكاء الاصطناعي*\n\n"
             "أكدر أساعدك بالأشياء التالية:\n\n"
-            "🔍 *البحث عن أدوات:* أرسلّي وصف الأداة اللي تريدها "
-            "وأني أبحثلك بـ GitHub\n"
-            "مثال: `أداة تحويل النص إلى صوت بالذكاء الاصطناعي`\n\n"
+            "🔍 *البحث عن أدوات:* أرسلّي وصف الأداة اللي تريدها وأني أبحثلك بـ GitHub\n"
+            "📦 *سحب المشاريع:* أرسلّي رابط أي مشروع من GitHub وأسحبلك الكود مالته بالكامل بملف واحد!\n"
             "📰 *أخبار يومية:* أرسلّك تلقائياً أحدث أخبار AI كل يوم\n\n"
-            "أرسلّي أي وصف لأداة وأني أبحثلك! 👇"
+            "أرسلّي أي وصف أو رابط وأني جاهز! 👇"
         )
         _safe_reply(bot_instance, message, welcome_text)
         logger.info("Start command from user %s", message.from_user.id)
@@ -152,8 +115,7 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
             "/help - عرض المساعدة\n"
             "/status - حالة البوت\n\n"
             "🔍 *للبحث:* أرسل وصف الأداة اللي تريدها مباشرة\n"
-            "مثال: `text to speech AI tool`\n"
-            "مثال: `أداة لتحليل الصور بالذكاء الاصطناعي`"
+            "📦 *لسحب الأكواد:* أرسل رابط المستودع (مثال: `https://github.com/user/repo`)"
         )
         _safe_reply(bot_instance, message, help_text)
 
@@ -171,16 +133,60 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         )
         _safe_reply(bot_instance, message, status_text)
 
+    # --------------------------------------------------------
+    # الدالة الجديدة: سحب مشاريع GitHub (يجب أن تكون قبل دالة البحث)
+    # --------------------------------------------------------
+    @bot_instance.message_handler(
+        func=lambda message: message.text and "github.com" in message.text,
+        chat_types=["private", "group", "supergroup"]
+    )
+    def handle_github_fetch(message: telebot.types.Message) -> None:
+        msg = bot_instance.reply_to(message, "⏳ جاري سحب الأكواد وهيكلية المستودع... ثواني بس!")
+        try:
+            url_text = message.text.strip()
+            match = re.search(r"github\.com/([\w-]+/[\w.-]+)", url_text)
+            
+            if match:
+                repo_path = match.group(1)
+                gitingest_url = f"https://gitingest.com/raw/{repo_path}"
+                headers = {"User-Agent": "Mozilla/5.0"}
+                response = requests.get(gitingest_url, headers=headers)
+                
+                if response.status_code == 200:
+                    file_stream = io.BytesIO(response.content)
+                    file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
+                    
+                    bot_instance.send_document(
+                        message.chat.id,
+                        document=file_stream,
+                        caption="✅ اكتمل السحب! تفضل هذا كود المشروع بالكامل."
+                    )
+                    bot_instance.delete_message(message.chat.id, msg.message_id)
+                else:
+                    bot_instance.edit_message_text(
+                        "❌ عذراً، لم أتمكن من سحب المستودع (قد يكون خاصاً أو كبير جداً).",
+                        message.chat.id, msg.message_id
+                    )
+            else:
+                bot_instance.edit_message_text(
+                    "❌ الرابط غير صحيح.",
+                    message.chat.id, msg.message_id
+                )
+        except Exception as e:
+            logger.exception("GitHub fetch failed")
+            bot_instance.edit_message_text(
+                "❌ حدث خطأ أثناء سحب الملف.",
+                message.chat.id, msg.message_id
+            )
+
+    # --------------------------------------------------------
+    # دالة البحث العام (يجب أن تبقى في النهاية لتلتقط باقي الرسائل)
+    # --------------------------------------------------------
     @bot_instance.message_handler(
         func=lambda message: True, chat_types=["private", "group", "supergroup"]
     )
     def handle_search(message: telebot.types.Message) -> None:
-        """Handle free-text messages as tool search queries.
-
-        Entire handler is wrapped in a top-level guard so that no
-        exception — from Gemini, GitHub, Telegram, or Python itself —
-        can ever crash the polling thread.
-        """
+        """Handle free-text messages as tool search queries."""
         try:
             _handle_search_inner(bot_instance, message)
         except Exception:
@@ -218,7 +224,6 @@ def _handle_search_inner(
     except Exception:
         logger.debug("Failed to send typing action")
 
-    # Step 1: Extract English keywords via Gemini
     print(f"[SEARCH] Step 1: Gemini extraction for: {user_text}")
     search_query = extract_search_qualifiers(user_text)
 
@@ -233,7 +238,6 @@ def _handle_search_inner(
 
     print(f"[SEARCH] Gemini Keywords: {search_query}")
 
-    # Step 2: Search GitHub with English keywords only
     print(f"[SEARCH] Step 2: GitHub search for: {search_query}")
     try:
         repos = search_repos_by_query(search_query, max_results=3)
@@ -268,7 +272,6 @@ def _handle_search_inner(
         )
         return
 
-    # Prepare repo data for translation
     repo_dicts = [
         {
             "name": repo.full_name,
@@ -280,7 +283,6 @@ def _handle_search_inner(
         for repo in repos
     ]
 
-    # Step 3: Translate results to Iraqi Arabic
     print(f"[SEARCH] Step 3: Translating {len(repos)} results")
     translated = translate_repo_results(repo_dicts)
 
@@ -291,15 +293,7 @@ def _handle_search_inner(
 
 
 def send_message(chat_id: str, text: str) -> bool:
-    """Send a message to a specific chat.
-
-    Args:
-        chat_id: Telegram chat ID to send to.
-        text: Message text (Markdown formatted).
-
-    Returns:
-        True if message was sent successfully.
-    """
+    """Send a message to a specific chat."""
     bot_instance = get_bot()
 
     if len(text) > 4000:
@@ -314,21 +308,12 @@ def send_message(chat_id: str, text: str) -> bool:
 
 
 def _split_message(text: str, max_length: int) -> list[str]:
-    """Split a long message into chunks at line boundaries.
-
-    Args:
-        text: Text to split.
-        max_length: Maximum length per chunk.
-
-    Returns:
-        List of text chunks, each at most max_length characters.
-    """
+    """Split a long message into chunks at line boundaries."""
     chunks: list[str] = []
     lines = text.split("\n")
     current_chunk = ""
 
     for line in lines:
-        # If a single line exceeds the limit, hard-split it
         if len(line) > max_length:
             if current_chunk:
                 chunks.append(current_chunk.strip())
@@ -351,12 +336,7 @@ def _split_message(text: str, max_length: int) -> list[str]:
 
 
 def start_polling() -> None:
-    """Start the Telegram bot polling loop with automatic restarts.
-
-    If polling crashes, it will retry up to ``_MAX_POLLING_RETRIES``
-    times with a short delay between attempts. This ensures transient
-    Telegram API issues do not permanently kill the bot.
-    """
+    """Start the Telegram bot polling loop with automatic restarts."""
     bot_instance = get_bot()
     logger.info("Starting Telegram bot polling...")
 
@@ -368,7 +348,6 @@ def start_polling() -> None:
                 long_polling_timeout=60,
                 logger_level=logging.WARNING,
             )
-            # infinity_polling returned normally (shouldn't happen)
             break
         except Exception:
             logger.exception(
