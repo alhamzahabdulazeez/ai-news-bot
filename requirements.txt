@@ -4,3 +4,6 @@ requests==2.32.3
 feedparser==6.0.11
 APScheduler==3.11.0
 Flask==3.0.3
+gTTS
+PyPDF2
+youtube-transcript-api
