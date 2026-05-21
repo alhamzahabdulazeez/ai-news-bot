@@ -98,12 +98,11 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
             "🤖 *مرحبا! أني بوت أخبار الذكاء الاصطناعي*\n\n"
             "أكدر أساعدك بالأشياء التالية:\n\n"
             "🔍 *البحث عن أدوات:* أرسلّي وصف الأداة اللي تريدها وأني أبحثلك بـ GitHub\n"
-            "📦 *سحب المشاريع:* أرسلّي رابط أي مشروع من GitHub وأسحبلك الكود مالته بالكامل بملف واحد!\n"
+            "📦 *سحب المشاريع:* استخدم الأمر /fetch أو أرسلّي رابط أي مشروع من GitHub وأسحبلك الكود مالته بالكامل!\n"
             "📰 *أخبار يومية:* أرسلّك تلقائياً أحدث أخبار AI كل يوم\n\n"
             "أرسلّي أي وصف أو رابط وأني جاهز! 👇"
         )
         _safe_reply(bot_instance, message, welcome_text)
-        logger.info("Start command from user %s", message.from_user.id)
 
     @bot_instance.message_handler(
         commands=["help"], chat_types=["private", "group", "supergroup"]
@@ -112,10 +111,10 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         help_text = (
             "📋 *الأوامر المتاحة:*\n\n"
             "/start - بدء البوت\n"
+            "/fetch - سحب مشروع من GitHub\n"
             "/help - عرض المساعدة\n"
             "/status - حالة البوت\n\n"
-            "🔍 *للبحث:* أرسل وصف الأداة اللي تريدها مباشرة\n"
-            "📦 *لسحب الأكواد:* أرسل رابط المستودع (مثال: `https://github.com/user/repo`)"
+            "🔍 *للبحث:* أرسل وصف الأداة اللي تريدها مباشرة"
         )
         _safe_reply(bot_instance, message, help_text)
 
@@ -134,7 +133,21 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
         _safe_reply(bot_instance, message, status_text)
 
     # --------------------------------------------------------
-    # الدالة الجديدة: سحب مشاريع GitHub (يجب أن تكون قبل دالة البحث)
+    # الأمر الجديد: تهيئة المستخدم لسحب المشروع
+    # --------------------------------------------------------
+    @bot_instance.message_handler(
+        commands=["fetch"], chat_types=["private", "group", "supergroup"]
+    )
+    def handle_fetch_command(message: telebot.types.Message) -> None:
+        fetch_text = (
+            "📦 *أداة سحب المشاريع جاهزة!*\n\n"
+            "أرسل لي رابط أي مستودع من GitHub الآن، وسأقوم بسحب الكود بالكامل بملف واحد.\n\n"
+            "مثال:\n`https://github.com/aaif-goose/goose`"
+        )
+        _safe_reply(bot_instance, message, fetch_text)
+
+    # --------------------------------------------------------
+    # دالة اصطياد وسحب مشاريع GitHub
     # --------------------------------------------------------
     @bot_instance.message_handler(
         func=lambda message: message.text and "github.com" in message.text,
@@ -180,182 +193,88 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
             )
 
     # --------------------------------------------------------
-    # دالة البحث العام (يجب أن تبقى في النهاية لتلتقط باقي الرسائل)
+    # دالة البحث العام بالذكاء الاصطناعي
     # --------------------------------------------------------
     @bot_instance.message_handler(
         func=lambda message: True, chat_types=["private", "group", "supergroup"]
     )
     def handle_search(message: telebot.types.Message) -> None:
-        """Handle free-text messages as tool search queries."""
         try:
             _handle_search_inner(bot_instance, message)
         except Exception:
-            logger.exception(
-                "Unhandled exception in search handler for user %s",
-                message.from_user.id if message.from_user else "unknown",
-            )
-            _safe_reply(
-                bot_instance,
-                message,
-                "⚠️ صار خطأ غير متوقع. جرب مرة ثانية.",
-                use_markdown=False,
-            )
+            logger.exception("Unhandled exception in search handler")
+            _safe_reply(bot_instance, message, "⚠️ صار خطأ غير متوقع. جرب مرة ثانية.", use_markdown=False)
 
-
-def _handle_search_inner(
-    bot_instance: telebot.TeleBot,
-    message: telebot.types.Message,
-) -> None:
-    """Core search logic, called inside a crash-proof wrapper."""
+def _handle_search_inner(bot_instance: telebot.TeleBot, message: telebot.types.Message) -> None:
     user_text = message.text
     if not user_text or len(user_text.strip()) < 3:
-        _safe_reply(
-            bot_instance,
-            message,
-            "⚠️ الرجاء إرسال وصف أطول للأداة المطلوبة.",
-            use_markdown=False,
-        )
+        _safe_reply(bot_instance, message, "⚠️ الرجاء إرسال وصف أطول للأداة المطلوبة.", use_markdown=False)
         return
-
-    logger.info("Search request from user %s: %s", message.from_user.id, user_text)
 
     try:
         bot_instance.send_chat_action(message.chat.id, "typing")
     except Exception:
-        logger.debug("Failed to send typing action")
+        pass
 
-    print(f"[SEARCH] Step 1: Gemini extraction for: {user_text}")
     search_query = extract_search_qualifiers(user_text)
-
     if not search_query:
-        _safe_reply(
-            bot_instance,
-            message,
-            "⚠️ ما كدرت أستخرج كلمات بحث إنجليزية من وصفك. جرب مرة ثانية بوصف مختلف.",
-            use_markdown=False,
-        )
+        _safe_reply(bot_instance, message, "⚠️ ما كدرت أستخرج كلمات بحث إنجليزية من وصفك. جرب مرة ثانية بوصف مختلف.", use_markdown=False)
         return
 
-    print(f"[SEARCH] Gemini Keywords: {search_query}")
-
-    print(f"[SEARCH] Step 2: GitHub search for: {search_query}")
     try:
         repos = search_repos_by_query(search_query, max_results=3)
-    except GitHubSearchError as e:
-        print(f"[SEARCH] GitHub error: {e}")
-        _safe_reply(
-            bot_instance,
-            message,
-            f"⚠️ خطأ بـ GitHub API.\n\n[Debug]: {e!s}",
-            use_markdown=False,
-        )
-        return
     except Exception as e:
-        print(f"[SEARCH] GitHub EXCEPTION: {e}")
-        _safe_reply(
-            bot_instance,
-            message,
-            f"⚠️ خطأ بالاتصال بـ GitHub.\n\n[Debug]: {e!s}",
-            use_markdown=False,
-        )
+        _safe_reply(bot_instance, message, f"⚠️ خطأ بالاتصال بـ GitHub.\n\n[Debug]: {e!s}", use_markdown=False)
         return
-
-    print(f"[SEARCH] Step 2 result: {len(repos)} repos found")
 
     if not repos:
-        _safe_reply(
-            bot_instance,
-            message,
-            f"😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!\n\n"
-            f"[Debug] Gemini keywords: {search_query}",
-            use_markdown=False,
-        )
+        _safe_reply(bot_instance, message, "😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!", use_markdown=False)
         return
 
     repo_dicts = [
-        {
-            "name": repo.full_name,
-            "description": repo.description,
-            "url": repo.html_url,
-            "stars": str(repo.stars),
-            "language": repo.language,
-        }
-        for repo in repos
+        {"name": r.full_name, "description": r.description, "url": r.html_url, "stars": str(r.stars), "language": r.language}
+        for r in repos
     ]
 
-    print(f"[SEARCH] Step 3: Translating {len(repos)} results")
     translated = translate_repo_results(repo_dicts)
-
     escaped_user_text = _escape_markdown(user_text[:50])
     header = f"🔍 *نتائج البحث عن:* `{escaped_user_text}`\n\n"
     _safe_reply(bot_instance, message, header + translated)
-    logger.info("Sent %d results to user %s", len(repos), message.from_user.id)
 
 
 def send_message(chat_id: str, text: str) -> bool:
-    """Send a message to a specific chat."""
     bot_instance = get_bot()
-
     if len(text) > 4000:
-        chunks = _split_message(text, 4000)
-        ok = True
-        for chunk in chunks:
+        for chunk in _split_message(text, 4000):
             if not _safe_send(bot_instance, chat_id, chunk):
-                ok = False
-        return ok
-
+                return False
+        return True
     return _safe_send(bot_instance, chat_id, text)
 
 
 def _split_message(text: str, max_length: int) -> list[str]:
-    """Split a long message into chunks at line boundaries."""
-    chunks: list[str] = []
-    lines = text.split("\n")
-    current_chunk = ""
-
+    chunks, lines, current_chunk = [], text.split("\n"), ""
     for line in lines:
         if len(line) > max_length:
             if current_chunk:
                 chunks.append(current_chunk.strip())
                 current_chunk = ""
-            for i in range(0, len(line), max_length):
-                chunks.append(line[i : i + max_length])
+            chunks.extend([line[i : i + max_length] for i in range(0, len(line), max_length)])
             continue
-
         if len(current_chunk) + len(line) + 1 > max_length:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
+            if current_chunk: chunks.append(current_chunk.strip())
             current_chunk = line + "\n"
         else:
             current_chunk += line + "\n"
-
-    if current_chunk.strip():
-        chunks.append(current_chunk.strip())
-
+    if current_chunk.strip(): chunks.append(current_chunk.strip())
     return chunks
 
 
 def start_polling() -> None:
-    """Start the Telegram bot polling loop with automatic restarts."""
     bot_instance = get_bot()
-    logger.info("Starting Telegram bot polling...")
-
     for attempt in range(1, _MAX_POLLING_RETRIES + 1):
         try:
-            logger.info("Polling attempt %d/%d", attempt, _MAX_POLLING_RETRIES)
-            bot_instance.infinity_polling(
-                timeout=60,
-                long_polling_timeout=60,
-                logger_level=logging.WARNING,
-            )
+            bot_instance.infinity_polling(timeout=60, long_polling_timeout=60, logger_level=logging.WARNING)
             break
         except Exception:
-            logger.exception(
-                "Polling crashed (attempt %d/%d), restarting in %ds",
-                attempt,
-                _MAX_POLLING_RETRIES,
-                _POLLING_RETRY_DELAY,
-            )
             time.sleep(_POLLING_RETRY_DELAY)
-
-    logger.critical("Polling exhausted all %d retries", _MAX_POLLING_RETRIES)
