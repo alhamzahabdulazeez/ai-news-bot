@@ -280,5 +280,10 @@ if __name__ == "__main__":
     scheduler = BackgroundScheduler()
     scheduler.add_job(daily_channel_publisher, 'interval', hours=24)
     scheduler.start()
+    
+    # هذا السطر السحري اللي راح يمسح أي تعليق أو تضارب بتليكرام
+    try: bot.remove_webhook()
+    except: pass
+    
     threading.Thread(target=lambda: bot.infinity_polling(timeout=60), daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 7860)))
