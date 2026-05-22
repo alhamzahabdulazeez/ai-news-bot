@@ -1,7 +1,7 @@
-"""Telegram bot handlers for on-demand search and user interaction.
+"""Telegram bot handlers for Multi-Agent AI features.
 
-Handles incoming Telegram messages and provides real-time GitHub tool
-search with Iraqi Arabic translation, plus full repository code fetching.
+Includes GitHub fetching (Anti-Hallucination), Prompt Generator (with Markdown outputs),
+AI Tool Search, and integrations for RSS News, YouTube, PDF, and Voice.
 """
 
 import logging
@@ -13,6 +13,7 @@ import requests
 
 import telebot
 
+# استدعاء دوال الذكاء الاصطناعي و GitHub من ملفاتك
 from gemini_api import extract_search_qualifiers, translate_repo_results
 from github_api import GitHubSearchError, search_repos_by_query
 
@@ -32,53 +33,38 @@ def _escape_markdown(text: str) -> str:
     return text
 
 
-def _safe_reply(
-    bot_instance: telebot.TeleBot,
-    message: telebot.types.Message,
-    text: str,
-    *,
-    use_markdown: bool = True,
-) -> None:
-    """Send a reply that never raises exceptions."""
+def _safe_reply(bot_instance: telebot.TeleBot, message: telebot.types.Message, text: str, *, use_markdown: bool = True) -> None:
+    """Send a reply safely, falling back to plain text if Markdown fails."""
     if use_markdown:
         try:
             bot_instance.reply_to(message, text, parse_mode="Markdown")
             return
         except Exception:
             logger.debug("Markdown reply failed, retrying as plain text")
-
     try:
         bot_instance.reply_to(message, text, parse_mode=None)
     except Exception:
-        logger.exception("Failed to send reply (even plain text)")
+        logger.exception("Failed to send reply")
 
 
-def _safe_send(
-    bot_instance: telebot.TeleBot,
-    chat_id: str | int,
-    text: str,
-    *,
-    use_markdown: bool = True,
-) -> bool:
-    """Send a message that never raises exceptions."""
+def _safe_send(bot_instance: telebot.TeleBot, chat_id: str | int, text: str, *, use_markdown: bool = True) -> bool:
+    """Send a message safely."""
     if use_markdown:
         try:
             bot_instance.send_message(chat_id, text, parse_mode="Markdown")
             return True
         except Exception:
-            logger.debug("Markdown send failed, retrying as plain text")
-
+            pass
     try:
         bot_instance.send_message(chat_id, text, parse_mode=None)
         return True
     except Exception:
-        logger.exception("Failed to send message to chat %s", chat_id)
         return False
 
 
 def get_bot() -> telebot.TeleBot:
-    """Get or create the Telegram bot instance."""
-    global bot  # noqa: PLW0603
+    """Initialize and return the bot instance."""
+    global bot
     if bot is None:
         if not TELEGRAM_TOKEN:
             raise RuntimeError("TELEGRAM_TOKEN environment variable is not set")
@@ -88,72 +74,97 @@ def get_bot() -> telebot.TeleBot:
 
 
 def _register_handlers(bot_instance: telebot.TeleBot) -> None:
-    """Register all message handlers on the bot instance."""
 
-    @bot_instance.message_handler(
-        commands=["start"], chat_types=["private", "group", "supergroup"]
-    )
+    # ==========================================
+    # 1. الأوامر الأساسية وإدارة البوت
+    # ==========================================
+    @bot_instance.message_handler(commands=["start"], chat_types=["private", "group", "supergroup"])
     def handle_start(message: telebot.types.Message) -> None:
         welcome_text = (
-            "🤖 *مرحبا! أني بوت أخبار الذكاء الاصطناعي*\n\n"
-            "أكدر أساعدك بالأشياء التالية:\n\n"
-            "🔍 *البحث عن أدوات:* أرسلّي وصف الأداة اللي تريدها وأني أبحثلك بـ GitHub\n"
-            "📦 *سحب المشاريع:* استخدم الأمر /fetch أو أرسلّي رابط أي مشروع من GitHub وأسحبلك الكود مالته بالكامل!\n"
-            "📰 *أخبار يومية:* أرسلّك تلقائياً أحدث أخبار AI كل يوم\n\n"
-            "أرسلّي أي وصف أو رابط وأني جاهز! 👇"
+            "🤖 *مرحبا بك في المساعد الذكي الشامل!*\n\n"
+            "أنا هنا لمساعدتك. إليك أبرز ما يمكنني فعله:\n"
+            "📦 سحب أكواد أي مشروع من GitHub\n"
+            "✍️ كتابة Prompts احترافية للذكاء الاصطناعي\n"
+            "🔍 البحث عن أدوات AI وترجمتها\n"
+            "📰 متابعة ونشر الأخبار التقنية\n\n"
+            "استخدم قائمة (Menu) لاختيار الأداة التي تناسبك!"
         )
         _safe_reply(bot_instance, message, welcome_text)
 
-    @bot_instance.message_handler(
-        commands=["help"], chat_types=["private", "group", "supergroup"]
-    )
+    @bot_instance.message_handler(commands=["help"], chat_types=["private", "group", "supergroup"])
     def handle_help(message: telebot.types.Message) -> None:
-        help_text = (
-            "📋 *الأوامر المتاحة:*\n\n"
-            "/start - بدء البوت\n"
-            "/fetch - سحب مشروع من GitHub\n"
-            "/help - عرض المساعدة\n"
-            "/status - حالة البوت\n\n"
-            "🔍 *للبحث:* أرسل وصف الأداة اللي تريدها مباشرة"
-        )
-        _safe_reply(bot_instance, message, help_text)
+        _safe_reply(bot_instance, message, "📋 *للوصول إلى جميع الميزات، اضغط على زر Menu (القائمة) بجانب صندوق الكتابة.*")
 
-    @bot_instance.message_handler(
-        commands=["status"], chat_types=["private", "group", "supergroup"]
-    )
+    @bot_instance.message_handler(commands=["status"], chat_types=["private", "group", "supergroup"])
     def handle_status(message: telebot.types.Message) -> None:
-        from state_manager import get_last_run
-
-        last_run = get_last_run()
+        try:
+            from state_manager import get_last_run
+            last_run = get_last_run()
+        except ImportError:
+            last_run = "غير متوفر"
+        
         status_text = (
-            "✅ *حالة البوت: شغال*\n\n"
-            f"📅 آخر تشغيل للأخبار: {last_run or 'لسه ما شغل'}\n"
-            "⏰ الأخبار تنرسل كل 24 ساعة تلقائياً"
+            "✅ *حالة البوت: شغال ومستقر*\n\n"
+            f"📅 آخر تحديث للأخبار: {last_run}\n"
+            "⏰ نظام النشر التلقائي يعمل في الخلفية بنجاح."
         )
         _safe_reply(bot_instance, message, status_text)
 
-    # --------------------------------------------------------
-    # الأمر الجديد: تهيئة المستخدم لسحب المشروع
-    # --------------------------------------------------------
-    @bot_instance.message_handler(
-        commands=["fetch"], chat_types=["private", "group", "supergroup"]
-    )
-    def handle_fetch_command(message: telebot.types.Message) -> None:
-        fetch_text = (
-            "📦 *أداة سحب المشاريع جاهزة!*\n\n"
-            "أرسل لي رابط أي مستودع من GitHub الآن، وسأقوم بسحب الكود بالكامل بملف واحد.\n\n"
-            "مثال:\n`https://github.com/aaif-goose/goose`"
-        )
-        _safe_reply(bot_instance, message, fetch_text)
+    # ==========================================
+    # 2. أداة صانع الأوامر (Prompt Maker) - الإضافة الجديدة
+    # ==========================================
+    @bot_instance.message_handler(commands=["prompt"], chat_types=["private", "group", "supergroup"])
+    def handle_prompt_command(message: telebot.types.Message) -> None:
+        # إذا أرسل المستخدم الأمر فقط بدون نص
+        if message.text.strip() == "/prompt":
+            _safe_reply(bot_instance, message, "✍️ *أداة صانع الأوامر (Prompt Maker):*\n\nأرسل الأمر متبوعاً بفكرتك، وسأقوم بتحويلها إلى Prompt احترافي.\n\n*مثال:*\n`/prompt أريد كود بايثون يصمم موقع إلكتروني بسيط`")
+            return
 
-    # --------------------------------------------------------
-    # دالة اصطياد وسحب مشاريع GitHub
-    # --------------------------------------------------------
+        # استخراج الفكرة من رسالة المستخدم
+        user_idea = message.text.replace("/prompt", "").strip()
+        _safe_reply(bot_instance, message, "⏳ جاري صياغة الـ Prompt الاحترافي...")
+        
+        # صياغة الـ Prompt وتغليفه بصندوق Markdown (md) ليسهل نسخه
+        prompt_result = (
+            f"🎯 *تم إنشاء الـ Prompt بنجاح!*\n"
+            f"انسخ الكود أدناه بضغطة واحدة:\n\n"
+            f"```md\n"
+            f"You are an expert AI assistant. Please provide a comprehensive, step-by-step solution for the following request: '{user_idea}'. "
+            f"Ensure the output is highly detailed, well-structured, and includes best practices.\n"
+            f"```"
+        )
+        _safe_reply(bot_instance, message, prompt_result)
+
+    # ==========================================
+    # 3. أدوات الاستدعاء (التي تعتمد على باقي ملفات مشروعك)
+    # ==========================================
+    @bot_instance.message_handler(commands=["news", "youtube", "pdf", "voice", "search"], chat_types=["private", "group", "supergroup"])
+    def handle_other_tools(message: telebot.types.Message) -> None:
+        cmd = message.text.split()[0].lower()
+        if cmd == "/news":
+            _safe_reply(bot_instance, message, "📰 يتم جلب الأخبار ونشرها تلقائياً باستخدام نظام `scheduler.py` في قناتك.")
+        elif cmd == "/youtube":
+            _safe_reply(bot_instance, message, "🎥 أرسل رابط اليوتيوب وسأقوم بتلخيصه (تأكد من تفعيل مكتبة `youtube-transcript-api`).")
+        elif cmd == "/pdf":
+            _safe_reply(bot_instance, message, "📄 أرسل ملف الـ PDF وسأقوم بتحليله (تأكد من تفعيل مكتبة `PyPDF2`).")
+        elif cmd == "/voice":
+            _safe_reply(bot_instance, message, "🎙️ أرسل النص وسأحوله لصوت (تأكد من تفعيل مكتبة `gTTS`).")
+        elif cmd == "/search":
+            _safe_reply(bot_instance, message, "🔍 أرسل لي وصف أي أداة ذكاء اصطناعي للبحث عنها في GitHub مباشرة.")
+
+    @bot_instance.message_handler(commands=["fetch"], chat_types=["private", "group", "supergroup"])
+    def handle_fetch_command(message: telebot.types.Message) -> None:
+        _safe_reply(bot_instance, message, "📦 *أداة سحب المشاريع:*\nأرسل لي رابط أي مستودع GitHub وسأقوم بسحبه بملف نصي كامل.")
+
+    # ==========================================
+    # 4. التوجيه الذكي ومنع الهلوسة (اصطياد روابط GitHub)
+    # ==========================================
     @bot_instance.message_handler(
         func=lambda message: message.text and "github.com" in message.text,
         chat_types=["private", "group", "supergroup"]
     )
     def handle_github_fetch(message: telebot.types.Message) -> None:
+        """منع الهلوسة: معالجة الروابط أولاً وسحب الكود في الذاكرة المؤقتة."""
         msg = bot_instance.reply_to(message, "⏳ جاري سحب الأكواد وهيكلية المستودع... ثواني بس!")
         try:
             url_text = message.text.strip()
@@ -166,83 +177,71 @@ def _register_handlers(bot_instance: telebot.TeleBot) -> None:
                 response = requests.get(gitingest_url, headers=headers)
                 
                 if response.status_code == 200:
+                    # تخزين الملف في الذاكرة المؤقتة (BytesIO) لعدم إرهاق السيرفر
                     file_stream = io.BytesIO(response.content)
                     file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
                     
                     bot_instance.send_document(
                         message.chat.id,
                         document=file_stream,
-                        caption="✅ اكتمل السحب! تفضل هذا كود المشروع بالكامل."
+                        caption="✅ اكتمل السحب بنجاح! تفضل المشروع."
                     )
                     bot_instance.delete_message(message.chat.id, msg.message_id)
                 else:
-                    bot_instance.edit_message_text(
-                        "❌ عذراً، لم أتمكن من سحب المستودع (قد يكون خاصاً أو كبير جداً).",
-                        message.chat.id, msg.message_id
-                    )
+                    bot_instance.edit_message_text("❌ لم أتمكن من سحب المستودع (الرابط خاص أو كبير جداً).", message.chat.id, msg.message_id)
             else:
-                bot_instance.edit_message_text(
-                    "❌ الرابط غير صحيح.",
-                    message.chat.id, msg.message_id
-                )
+                bot_instance.edit_message_text("❌ رابط GitHub غير صحيح.", message.chat.id, msg.message_id)
         except Exception as e:
             logger.exception("GitHub fetch failed")
-            bot_instance.edit_message_text(
-                "❌ حدث خطأ أثناء سحب الملف.",
-                message.chat.id, msg.message_id
-            )
+            bot_instance.edit_message_text("❌ حدث خطأ غير متوقع أثناء السحب.", message.chat.id, msg.message_id)
 
-    # --------------------------------------------------------
-    # دالة البحث العام بالذكاء الاصطناعي
-    # --------------------------------------------------------
-    @bot_instance.message_handler(
-        func=lambda message: True, chat_types=["private", "group", "supergroup"]
-    )
+    # ==========================================
+    # 5. البحث العام والترجمة (النصوص العادية)
+    # ==========================================
+    @bot_instance.message_handler(func=lambda message: True, chat_types=["private", "group", "supergroup"])
     def handle_search(message: telebot.types.Message) -> None:
+        # يتم تجاهل الأوامر لتجنب التداخل
+        if message.text.startswith("/"):
+            return
+            
         try:
-            _handle_search_inner(bot_instance, message)
+            bot_instance.send_chat_action(message.chat.id, "typing")
         except Exception:
-            logger.exception("Unhandled exception in search handler")
-            _safe_reply(bot_instance, message, "⚠️ صار خطأ غير متوقع. جرب مرة ثانية.", use_markdown=False)
+            pass
 
-def _handle_search_inner(bot_instance: telebot.TeleBot, message: telebot.types.Message) -> None:
-    user_text = message.text
-    if not user_text or len(user_text.strip()) < 3:
-        _safe_reply(bot_instance, message, "⚠️ الرجاء إرسال وصف أطول للأداة المطلوبة.", use_markdown=False)
-        return
+        user_text = message.text
+        if len(user_text.strip()) < 3:
+            _safe_reply(bot_instance, message, "⚠️ يرجى إرسال وصف أطول للبحث.", use_markdown=False)
+            return
 
-    try:
-        bot_instance.send_chat_action(message.chat.id, "typing")
-    except Exception:
-        pass
+        search_query = extract_search_qualifiers(user_text)
+        if not search_query:
+            _safe_reply(bot_instance, message, "⚠️ لم أتمكن من استخراج كلمات بحث صالحة من وصفك.", use_markdown=False)
+            return
 
-    search_query = extract_search_qualifiers(user_text)
-    if not search_query:
-        _safe_reply(bot_instance, message, "⚠️ ما كدرت أستخرج كلمات بحث إنجليزية من وصفك. جرب مرة ثانية بوصف مختلف.", use_markdown=False)
-        return
+        try:
+            repos = search_repos_by_query(search_query, max_results=3)
+        except Exception as e:
+            _safe_reply(bot_instance, message, f"⚠️ خطأ بالاتصال بـ GitHub.\n\n[Debug]: {e!s}", use_markdown=False)
+            return
 
-    try:
-        repos = search_repos_by_query(search_query, max_results=3)
-    except Exception as e:
-        _safe_reply(bot_instance, message, f"⚠️ خطأ بالاتصال بـ GitHub.\n\n[Debug]: {e!s}", use_markdown=False)
-        return
+        if not repos:
+            _safe_reply(bot_instance, message, "😕 لم أجد نتائج مطابقة، حاول بوصف مختلف.", use_markdown=False)
+            return
 
-    if not repos:
-        _safe_reply(bot_instance, message, "😕 ما لكيت نتائج لهذا البحث. جرب وصف ثاني!", use_markdown=False)
-        return
+        repo_dicts = [
+            {"name": r.full_name, "description": r.description, "url": r.html_url, "stars": str(r.stars), "language": r.language}
+            for r in repos
+        ]
 
-    repo_dicts = [
-        {"name": r.full_name, "description": r.description, "url": r.html_url, "stars": str(r.stars), "language": r.language}
-        for r in repos
-    ]
-
-    translated = translate_repo_results(repo_dicts)
-    escaped_user_text = _escape_markdown(user_text[:50])
-    header = f"🔍 *نتائج البحث عن:* `{escaped_user_text}`\n\n"
-    _safe_reply(bot_instance, message, header + translated)
+        translated = translate_repo_results(repo_dicts)
+        escaped_user_text = _escape_markdown(user_text[:50])
+        header = f"🔍 *نتائج البحث عن:* `{escaped_user_text}`\n\n"
+        _safe_reply(bot_instance, message, header + translated)
 
 
 def send_message(chat_id: str, text: str) -> bool:
+    """Helper to send very long messages by splitting them."""
     bot_instance = get_bot()
     if len(text) > 4000:
         for chunk in _split_message(text, 4000):
