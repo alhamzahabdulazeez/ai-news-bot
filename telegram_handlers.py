@@ -69,6 +69,27 @@ def get_bot() -> telebot.TeleBot:
         if not TELEGRAM_TOKEN:
             raise RuntimeError("TELEGRAM_TOKEN environment variable is not set")
         bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="Markdown")
+        
+        # ==========================================
+        # 🔥 الحل الجذري: إجبار التليكرام على عرض القائمة الكاملة دائماً
+        # ==========================================
+        try:
+            bot.set_my_commands([
+                telebot.types.BotCommand("start", "بدء تشغيل البوت"),
+                telebot.types.BotCommand("status", "حالة البوت وموعد النشر القادم"),
+                telebot.types.BotCommand("fetch", "سحب كود مشروع من GitHub"),
+                telebot.types.BotCommand("prompt", "صانع الأوامر الاحترافية"),
+                telebot.types.BotCommand("search", "البحث عن أداة ذكاء اصطناعي"),
+                telebot.types.BotCommand("news", "جلب أحدث أخبار الذكاء الاصطناعي"),
+                telebot.types.BotCommand("youtube", "تلخيص فيديو يوتيوب"),
+                telebot.types.BotCommand("pdf", "قراءة وتحليل ملف PDF"),
+                telebot.types.BotCommand("voice", "تحويل النص إلى صوت"),
+                telebot.types.BotCommand("help", "عرض قائمة المساعدة")
+            ])
+        except Exception as e:
+            logger.error(f"Failed to set bot commands: {e}")
+        # ==========================================
+        
         _register_handlers(bot)
     return bot
 
