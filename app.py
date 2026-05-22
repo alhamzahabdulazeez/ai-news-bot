@@ -101,6 +101,18 @@ def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
     return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني جدولاً احترافياً بالماركداون ورأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
 
+# ─────────────────────────────── الدالة الخاصة بنشر الأخبار (نقلناها للأعلى لتجنب الأخطاء) ──────────────────
+
+def daily_channel_publisher():
+    """البث التلقائي والمستمر للقناة"""
+    if not CHAT_ID: return
+    try:
+        repos = search_github("topic:ai topic:automation", 1)
+        if repos:
+            msg_content = f"🔥 *أداة الأتمتة الموصى بها اليوم بواسطة العقل الآلي:*\n\nاسم المستودع: {repos[0]['name']}\nالوصف: {repos[0].get('description', 'أداة ممتازة')}\n\n🔗 الرابط: {repos[0]['html_url']}"
+            bot.send_message(CHAT_ID, msg_content)
+    except: pass
+
 # ─────────────────────────────── واجهة التليكرام والقائمة ─────────────────────────────
 
 def setup_menu():
@@ -108,6 +120,7 @@ def setup_menu():
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر والنشر"),
+            BotCommand("sendnews", "📤 نشر الأخبار في القناة فوراً"),
             BotCommand("fetch", "📦 سحب مشروع جيت هاب كامل"),
             BotCommand("blueprint", "⚙️ خريطة أتمتة لمشروع"),
             BotCommand("prompt", "🎯 مهندس الأوامر الاحترافية"), 
@@ -128,6 +141,20 @@ def handle_status(msg):
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
     bot.reply_to(msg, "📦 *أداة سحب المشاريع (بديل Gitingest):*\nأرسل لي رابط أي مستودع GitHub وسأقوم بسحب جميع الأكواد وجمعها في ملف نصي واحد فوراً.")
+
+@bot.message_handler(commands=["sendnews"])
+def handle_sendnews(msg):
+    """نشر الأخبار يدوياً عند الطلب"""
+    if not CHAT_ID:
+        bot.reply_to(msg, "⚠️ عذراً، لم يتم إعداد معرف القناة (CHAT_ID) في إعدادات Render.")
+        return
+    
+    bot.reply_to(msg, "⏳ جاري البحث عن أحدث أدوات الذكاء الاصطناعي وإرسالها للقناة...")
+    try:
+        daily_channel_publisher()
+        bot.reply_to(msg, "✅ تم نشر الأخبار في القناة بنجاح! راجع قناتك الآن.")
+    except Exception as e:
+        bot.reply_to(msg, f"❌ حدث خطأ أثناء النشر: {str(e)}")
 
 @bot.message_handler(commands=["start", "blueprint", "prompt", "debate", "podcast", "library", "compare", "search_tg", "webhook", "chat"])
 def cmd_handler(msg):
@@ -282,16 +309,6 @@ def incoming_webhook_catcher(uid):
         bot.send_message(uid, f"🪝 *وصلت إشارة وبيانات جديدة من نظام الأتمتة الخارجي:*\n\n```json\n{incoming_data}\n```")
     except: pass
     return "Captured Successfully", 200
-
-def daily_channel_publisher():
-    """البث التلقائي والمستمر للقناة كل 24 ساعة"""
-    if not CHAT_ID: return
-    try:
-        repos = search_github("topic:ai topic:automation", 1)
-        if repos:
-            msg_content = f"🔥 *أداة الأتمتة الموصى بها اليوم بواسطة العقل الآلي:*\n\nاسم المستودع: {repos[0]['name']}\nالوصف: {repos[0].get('description', 'أداة ممتازة')}\n\n🔗 الرابط: {repos[0]['html_url']}"
-            bot.send_message(CHAT_ID, msg_content)
-    except: pass
 
 if __name__ == "__main__":
     setup_menu()
