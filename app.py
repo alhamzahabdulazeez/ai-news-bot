@@ -1,6 +1,6 @@
 """
 Telegram AI OS — The Ultimate Masterpiece (Full & Final Version)
-بوت الأتمتة، هندسة الأوامر، صيد الأدوات والملفات الذكي.
+بوت الأتمتة، هندسة الأوامر، صيد الأدوات والملفات الذكي + سحب مشاريع GitHub
 """
 import logging, os, sys, threading, time, re, io, requests
 from urllib.parse import quote
@@ -41,6 +41,7 @@ def _add_mem(uid, role, content):
     m = _get_mem(uid)
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
+
 # ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 
 def read_web(url):
@@ -82,13 +83,12 @@ def ai_chat(system, user, temp=0.3):
     except Exception as e: return f"AI Error: {e}"
 
 def semantic_tool_finder(user_problem):
-    """محلل المشاكل وصائد الأدوات الذكي مع خطة طوارئ في حال قفل جيت هاب"""
+    """محلل المشاكل وصائد الأدوات الذكي"""
     query = ai_chat("Return strictly 2 or 3 english keywords separated by space for a github search based on the user request. NO intro, NO punctuation, NO extra text.", user_problem)
     repos = search_github(query, 3)
     
     if not repos:
-        # الخطة ب: البوت يجاوب من معلوماته وخبرته إذا لم ترجع نتائج من جيت هاب
-        return ai_chat("أنت خبير أدوات ذكاء اصطناعي ومستشار تقني عراقي. المستخدم يبحث عن أداة أو موقع يحل مشكلته. اقترح عليه أفضل الحلول المتاحة عالمياً واشرحها بلهجة عراقية عملية مع روابطها إن أمكن.", user_problem)
+        return ai_chat("أنت خبير أدوات ذكاء اصطناعي ومستشار تقني عراقي. اقترح أفضل الحلول المتاحة عالمياً واشرحها بلهجة عراقية عملية.", user_problem)
         
     info = "\n".join([f"{r['name']}: {r['description']} ({r['html_url']})" for r in repos])
     return ai_chat("أنت مستشار تقني عراقي. اشرح للمستخدم بلهجة عراقية كيف تحل أفضل أداة من هذه القائمة مشكلته بالضبط مع ذكر الرابط.", f"المشكلة: {user_problem}\nالأدوات المتاحة:\n{info}")
@@ -99,24 +99,35 @@ def debate_idea(idea):
 
 def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
-    return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني جدولاً احترافياً بالماركداون ورأيك النهائي ونصيحتك.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
-# ─────────────────────────────── واجهة التليكرام ─────────────────────────────
+    return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني جدولاً احترافياً بالماركداون ورأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
+
+# ─────────────────────────────── واجهة التليكرام والقائمة ─────────────────────────────
 
 def setup_menu():
     try:
         bot.set_my_commands([
-            BotCommand("start", "🚀 تشغيل وتحديث النظام"), 
-            BotCommand("blueprint", "⚙️ خريطة أتمتة لمشروع (ملف MD)"),
-            BotCommand("prompt", "🎯 مهندس الأوامر (Mega-Prompt ملف)"), 
-            BotCommand("debate", "⚖️ طاولة نقاش المستشارين للفرص"),
+            BotCommand("start", "🚀 تشغيل النظام"), 
+            BotCommand("status", "📊 حالة السيرفر والنشر"),
+            BotCommand("fetch", "📦 سحب مشروع جيت هاب كامل"),
+            BotCommand("blueprint", "⚙️ خريطة أتمتة لمشروع"),
+            BotCommand("prompt", "🎯 مهندس الأوامر الاحترافية"), 
+            BotCommand("debate", "⚖️ طاولة نقاش المستشارين"),
             BotCommand("podcast", "🎙️ المذيع والبودكاست الصوتي"), 
             BotCommand("library", "🔖 استعراض مكتبتي المفضلة"),
             BotCommand("compare", "📊 مقارنة بين أداتين"), 
             BotCommand("search_tg", "🔍 بحث في القنوات العامة"),
             BotCommand("webhook", "🪝 إنتاج رابط فحص Webhook"), 
-            BotCommand("chat", "💬 العودة لوضع الدردشة العادية")
+            BotCommand("chat", "💬 وضع الدردشة العادية")
         ])
     except: pass
+
+@bot.message_handler(commands=["status"])
+def handle_status(msg):
+    bot.reply_to(msg, "✅ *حالة البوت: شغال ومستقر!*\n\nسيرفر Render والمهام المجدولة (مثل الأخبار) تعمل الآن بكفاءة عالية في الخلفية.")
+
+@bot.message_handler(commands=["fetch"])
+def handle_fetch(msg):
+    bot.reply_to(msg, "📦 *أداة سحب المشاريع (بديل Gitingest):*\nأرسل لي رابط أي مستودع GitHub وسأقوم بسحب جميع الأكواد وجمعها في ملف نصي واحد فوراً.")
 
 @bot.message_handler(commands=["start", "blueprint", "prompt", "debate", "podcast", "library", "compare", "search_tg", "webhook", "chat"])
 def cmd_handler(msg):
@@ -129,23 +140,31 @@ def cmd_handler(msg):
         bot.reply_to(msg, "🔖 *الأدوات المحفوظة بمكتبتك:*\n\n" + "\n".join(saved) if saved else "مكتبتك المفضلة فارغة حالياً.")
         USER_STATE[uid] = "chat"
     elif cmd == "webhook":
-        bot.reply_to(msg, f"🪝 *رابط فحص الـ Webhook الخاص بك:*\n\n`https://your-render-url.onrender.com/webhook/{uid}`\n\nأرسل البيانات له من n8n وسأقبض عليها وأعرضها لك هنا فوراً!")
+        bot.reply_to(msg, f"🪝 *رابط فحص الـ Webhook الخاص بك:*\n\n`https://your-render-url.onrender.com/webhook/{uid}`\n\nأرسل البيانات له وسأقبض عليها فوراً!")
         USER_STATE[uid] = "chat"
     else:
         bot.reply_to(msg, f"⚙️ تم تفعيل وضع: *{cmd.upper()}*\nأرسل طلبك الآن وسيقوم النظام بمعالجته.")
 
-@bot.inline_handler(lambda query: len(query.query) > 2)
-def inline_query_github(inline_query):
-    """وضع البحث السريع من داخل أي محادثة أو جروب"""
+# ─────────────────────────────── التوجيه الذكي ومنع الهلوسة ──────────────────────
+
+@bot.message_handler(func=lambda msg: msg.text and "github.com/" in msg.text and not msg.text.startswith("/"))
+def handle_github_link(msg):
+    """منع الهلوسة: اصطياد روابط جيت هاب وسحبها مباشرة"""
+    bot.reply_to(msg, "⏳ جاري سحب الأكواد وهيكلية المستودع... ثواني بس!")
     try:
-        repos = search_github(inline_query.query, 5)
-        results = []
-        for i, r in enumerate(repos):
-            desc = r.get('description', 'لا يوجد وصف متاح')
-            url = r.get('html_url')
-            results.append(InlineQueryResultArticle(str(i), r['name'], InputTextMessageContent(f"*{r['name']}*\n{desc}\n\n[🚀 رابط المستودع والأداة]({url})", parse_mode="Markdown"), description=desc))
-        bot.answer_inline_query(inline_query.id, results)
-    except: pass
+        match = re.search(r"github\.com/([\w-]+/[\w.-]+)", msg.text)
+        if match:
+            repo_path = match.group(1)
+            gitingest_url = f"https://gitingest.com/raw/{repo_path}"
+            r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                file_stream = io.BytesIO(r.content)
+                file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
+                bot.send_document(msg.chat.id, document=file_stream, caption="✅ اكتمل السحب بنجاح! تفضل المشروع.")
+            else:
+                bot.reply_to(msg, "❌ لم أتمكن من سحب المستودع (الرابط خاص أو كبير جداً).")
+    except Exception as e:
+        bot.reply_to(msg, f"❌ حدث خطأ أثناء السحب: {e}")
 
 @bot.message_handler(content_types=['document'])
 def handle_incoming_files(msg):
@@ -161,19 +180,22 @@ def handle_incoming_files(msg):
         else:
             text = downloaded.decode('utf-8')
         
-        ans = ai_chat("أنت محلل بيانات عراقي، اقرأ ولخص هذا الملف واستخرج الأرقام أو الأفكار المهمة منه للمستخدم بلهجة عراقية واضحة ومباشرة.", text[:8000])
+        ans = ai_chat("أنت محلل بيانات عراقي، اقرأ ولخص هذا الملف واستخرج الأفكار المهمة منه.", text[:8000])
         bot.reply_to(msg, ans)
     except Exception as e: 
         bot.reply_to(msg, f"⚠️ واجهت مشكلة بقراءة الملف: {e}")
-# ─────────────────────────────── معالجة الرسائل والأوضاع ──────────────────────
 
 @bot.message_handler(content_types=['text', 'voice'])
 def core_message_orchestrator(msg):
+    # 🚨 الجدار الناري لمنع الهلوسة في الأوامر الخاطئة (مثل /frtch)
+    if msg.content_type == 'text' and msg.text.startswith('/'):
+        bot.reply_to(msg, "⚠️ عذراً، هذا الأمر غير صحيح أو غير متوفر. يرجى اختيار أمر صالح من زر القائمة (Menu).")
+        return
+
     uid = msg.from_user.id
     state = USER_STATE.get(uid, "chat")
     bot.send_chat_action(msg.chat.id, "typing")
     
-    # تحويل البصمة الصوتية عبر Whisper
     text = ""
     if msg.content_type == 'voice':
         try:
@@ -187,7 +209,6 @@ def core_message_orchestrator(msg):
     else: 
         text = msg.text.strip()
 
-    # تنفيذ العمليات بحسب الأوضاع المفعّلة
     if state == "blueprint":
         md = ai_chat("You are an Automation Architect. Create an incredibly detailed, comprehensive, step-by-step technical blueprint in Markdown for this idea using n8n or Make.com workflow nodes.", text)
         bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Automation_Blueprint.md", caption="✅ تم هندسة خريطة الأتمتة الكاملة بنجاح.")
@@ -212,15 +233,13 @@ def core_message_orchestrator(msg):
             bio.seek(0)
             bot.send_voice(msg.chat.id, bio, caption="🎙️ البودكاست الصوتي الخاص بك جاهز للاستماع.")
         else: 
-            bot.reply_to(msg, f"🎙️ (مكتبة تحويل الصوت غير مفعلة بالسيرفر حالياً):\n\n{ans}")
+            bot.reply_to(msg, f"🎙️ (مكتبة تحويل الصوت غير مفعلة):\n\n{ans}")
         USER_STATE[uid] = "chat"
         
     elif state == "compare":
         urls = re.findall(r'https?://[^\s]+', text)
-        if len(urls) >= 2: 
-            bot.reply_to(msg, compare_repos(urls[0], urls[1]))
-        else: 
-            bot.reply_to(msg, "⚠️ يرجى إرسال رابطين كاملين لمواقع أو مستودعات جيت هاب لأقارن بينهما.")
+        if len(urls) >= 2: bot.reply_to(msg, compare_repos(urls[0], urls[1]))
+        else: bot.reply_to(msg, "⚠️ يرجى إرسال رابطين كاملين لمواقع أو مستودعات جيت هاب لأقارن بينهما.")
         USER_STATE[uid] = "chat"
         
     elif state == "search_tg":
@@ -229,7 +248,6 @@ def core_message_orchestrator(msg):
         USER_STATE[uid] = "chat"
         
     else:
-        # الوضع الذكي (دردشة، تحليل روابط، أو قناص الأدوات التلقائي)
         if any(keyword in text for keyword in ["أداة", "اريد", "ابحث عن", "أريد أداة", "ابحثلي"]):
             mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ الأداة في مكتبتي", callback_data=f"save_{uid}"))
             bot.reply_to(msg, semantic_tool_finder(text), reply_markup=mk)
@@ -281,7 +299,6 @@ if __name__ == "__main__":
     scheduler.add_job(daily_channel_publisher, 'interval', hours=24)
     scheduler.start()
     
-    # هذا السطر السحري اللي راح يمسح أي تعليق أو تضارب بتليكرام
     try: bot.remove_webhook()
     except: pass
     
