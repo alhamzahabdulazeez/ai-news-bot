@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Production Grade)
+Telegram AI OS — The Ultimate Masterpiece (Production Grade - Crash Proof)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -31,12 +31,12 @@ if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     log.critical("النظام متوقف: المفاتيح الأساسية (TELEGRAM_TOKEN أو GEMINI_API_KEY) مفقودة.")
     sys.exit(1)
 
-bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="Markdown")
+# تم إيقاف الـ Markdown هنا لإنهاء مشكلة Error 400 (Can't parse entities) للأبد!
+bot = telebot.TeleBot(TELEGRAM_TOKEN)
 genai.configure(api_key=GEMINI_API_KEY)
 
 # ─────────────────────────────── الاكتشاف التلقائي للنموذج (لمنع خطأ 404 للأبد) ───────────────────────────
-# هذه الخوارزمية تبحث في حسابك عن النماذج المتاحة وتختار أفضلها تلقائياً
-SELECTED_MODEL_NAME = "gemini-1.5-flash" # خط الرجعة
+SELECTED_MODEL_NAME = "gemini-1.5-flash"
 try:
     available_models = []
     for m in genai.list_models():
@@ -44,13 +44,11 @@ try:
             available_models.append(m.name.replace('models/', ''))
     
     if available_models:
-        # نرتب الأولويات لأفضل النماذج المجانية والسريعة
         for pref in ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.0-pro', 'gemini-pro']:
             if pref in available_models:
                 SELECTED_MODEL_NAME = pref
                 break
         else:
-            # إذا لم يجد الأسماء المعروفة، يختار أول نموذج صالح تولده جوجل
             SELECTED_MODEL_NAME = available_models[0]
             
     log.info(f"✅ Auto-Selected AI Model: {SELECTED_MODEL_NAME}")
@@ -59,7 +57,7 @@ except Exception as e:
 
 llm_model = genai.GenerativeModel(SELECTED_MODEL_NAME)
 
-# إيقاف فلاتر الحماية لضمان عدم توقف الذكاء الاصطناعي عند تحليل أدوات برمجية بأسماء غريبة
+# إيقاف فلاتر الحماية
 SAFETY_SETTINGS = {
     'HARM_CATEGORY_HARASSMENT': 'BLOCK_NONE',
     'HARM_CATEGORY_HATE_SPEECH': 'BLOCK_NONE',
@@ -148,12 +146,11 @@ def debate_idea(idea):
 
 def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
-    return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني جدولاً احترافياً بالماركداون ورأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
+    return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني رأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
 
 # ─────────────────────────────── نظام النشر التلقائي الذكي ──────────────────
 
 def daily_channel_publisher():
-    """يسحب أهم 5 أدوات وينشرها كنشرة أخبار شاملة"""
     if not CHAT_ID: 
         log.error("CHAT_ID is missing. Cannot publish news.")
         return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
@@ -183,14 +180,16 @@ def daily_channel_publisher():
         
         system_instruction = (
             "أنت خبير ذكاء اصطناعي ومبرمج عراقي. اكتب 'نشرة أخبار تقنية شاملة' لقناتك على تليكرام. "
-            "المنشور يجب أن يستعرض *جميع* الأدوات في القائمة أدناه، اذكر اسم الأداة وفائدتها ورابطها. "
-            "اكتب بلهجة عراقية تقنية وحماسية، استخدم نقاطاً ورموزاً تعبيرية لترتيب المنشور بشكل جميل واحترافي. "
-            "تجنب الفصحى المعقدة والمقدمات الطويلة."
+            "المنشور يجب أن يستعرض جميع الأدوات في القائمة أدناه، اذكر اسم الأداة وفائدتها ورابطها. "
+            "اكتب بلهجة عراقية تقنية وحماسية. استخدم الرموز التعبيرية (Emojis) لترتيب المنشور وجعله احترافياً. "
+            "⚠️ هام جداً: ممنوع استخدام علامات النجمة (*) أو الشارحة (_) أو أي تنسيقات Markdown لتجنب الأخطاء. اكتب نصاً نظيفاً ومباشراً."
         )
         
         msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
+        
+        # قص النص بأمان بدون الخوف من انهيار التنسيقات
         safe_msg = msg_content[:4090]
-        bot.send_message(CHAT_ID, safe_msg, parse_mode="Markdown")
+        bot.send_message(CHAT_ID, safe_msg) # تم الحذف من هنا أيضاً لتجنب الأخطاء
         
         log.info(f"Published multiple news successfully. Topic: {selected_query}")
         return f"✅ تم بنجاح صيد ونشر نشرة إخبارية شاملة لـ 5 أدوات! (تصنيف البحث: {selected_query})"
@@ -222,11 +221,11 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, "✅ *حالة البوت: شغال ومستقر!*\n\nالخادم والمهام المجدولة تعمل بكفاءة عالية.")
+    bot.reply_to(msg, "✅ حالة البوت: شغال ومستقر!\n\nالخادم والمهام المجدولة تعمل بكفاءة عالية.")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
-    bot.reply_to(msg, "📦 *أداة سحب المشاريع:*\nأرسل لي رابط أي مستودع GitHub وسأقوم بسحب الأكواد.")
+    bot.reply_to(msg, "📦 أداة سحب المشاريع:\nأرسل لي رابط أي مستودع GitHub وسأقوم بسحب الأكواد.")
 
 @bot.message_handler(commands=["sendnews"])
 def handle_sendnews(msg):
@@ -242,13 +241,13 @@ def cmd_handler(msg):
     
     if cmd == "library":
         saved = USER_LIBRARY.get(uid, [])
-        bot.reply_to(msg, "🔖 *الأدوات المحفوظة بمكتبتك:*\n\n" + "\n".join(saved) if saved else "مكتبتك المفضلة فارغة حالياً.")
+        bot.reply_to(msg, "🔖 الأدوات المحفوظة بمكتبتك:\n\n" + "\n".join(saved) if saved else "مكتبتك المفضلة فارغة حالياً.")
         USER_STATE[uid] = "chat"
     elif cmd == "webhook":
-        bot.reply_to(msg, f"🪝 *رابط فحص الـ Webhook الخاص بك:*\n\n`https://your-render-url.onrender.com/webhook/{uid}`\n\nأرسل البيانات له وسأقبض عليها فوراً!")
+        bot.reply_to(msg, f"🪝 رابط فحص الـ Webhook الخاص بك:\n\nhttps://your-render-url.onrender.com/webhook/{uid}\n\nأرسل البيانات له وسأقبض عليها فوراً!")
         USER_STATE[uid] = "chat"
     else:
-        bot.reply_to(msg, f"⚙️ تم تفعيل وضع: *{cmd.upper()}*\nأرسل طلبك الآن وسيقوم النظام بمعالجته.")
+        bot.reply_to(msg, f"⚙️ تم تفعيل وضع: {cmd.upper()}\nأرسل طلبك الآن وسيقوم النظام بمعالجته.")
 
 @bot.message_handler(func=lambda msg: msg.text and "github.com/" in msg.text and not msg.text.startswith("/"))
 def handle_github_link(msg):
@@ -300,20 +299,20 @@ def core_message_orchestrator(msg):
     
     text = ""
     if msg.content_type == 'voice':
-        bot.reply_to(msg, "⚠️ عذراً، تحليل الصوت تم إيقافه حالياً لعدم توفر مكتبة معالجة الصوت.")
+        bot.reply_to(msg, "⚠️ عذراً، تحليل الصوت تم إيقافه حالياً.")
         return
     else: 
         text = msg.text.strip()
 
     try:
         if state == "blueprint":
-            md = ai_chat("You are an Automation Architect. Create an incredibly detailed, comprehensive, step-by-step technical blueprint in Markdown for this idea using n8n or Make.com workflow nodes.", text)
-            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Automation_Blueprint.md", caption="✅ تم هندسة خريطة الأتمتة الكاملة بنجاح.")
+            md = ai_chat("You are an Automation Architect. Create an incredibly detailed, comprehensive, step-by-step technical blueprint for this idea using n8n or Make.com workflow nodes.", text)
+            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Automation_Blueprint.txt", caption="✅ تم هندسة خريطة الأتمتة الكاملة بنجاح.")
             USER_STATE[uid] = "chat"
             
         elif state == "prompt":
             md = ai_chat("You are an expert Prompt Engineer. Convert the user's idea into a professional, advanced English Mega-Prompt optimized for Claude 3.5 Sonnet or GPT-4o.", text)
-            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Engineered_MegaPrompt.md", caption="✅ تفضل عيني، تم صياغة البرومبت المحترف داخل الملف.")
+            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Engineered_MegaPrompt.txt", caption="✅ تفضل عيني، تم صياغة البرومبت المحترف داخل الملف.")
             USER_STATE[uid] = "chat"
             
         elif state == "debate":
@@ -341,7 +340,7 @@ def core_message_orchestrator(msg):
             
         elif state == "search_tg":
             res = tg_dorks(text)
-            bot.reply_to(msg, "🔍 *روابط قنوات تليكرام التي عثرت عليها:*\n\n" + "\n".join(res) if res else "لم أعثر على نتائج.")
+            bot.reply_to(msg, "🔍 روابط قنوات تليكرام التي عثرت عليها:\n\n" + "\n".join(res) if res else "لم أعثر على نتائج.")
             USER_STATE[uid] = "chat"
             
         else:
@@ -379,7 +378,7 @@ def health_check():
 def incoming_webhook_catcher(uid):
     incoming_data = request.json or request.args
     try: 
-        bot.send_message(uid, f"🪝 *وصلت بيانات جديدة:*\n\n```json\n{incoming_data}\n```")
+        bot.send_message(uid, f"🪝 وصلت بيانات جديدة:\n\n{incoming_data}")
     except Exception as e: log.error(f"Webhook Error: {e}")
     return "Captured Successfully", 200
 
@@ -389,7 +388,6 @@ def trigger_news_manually():
     return "تم إرسال أمر النشر بنجاح!", 200
 
 def start_polling():
-    """حماية الـ Polling من التوقف بسبب انقطاع الشبكة"""
     while True:
         try:
             log.info("Starting Telegram polling...")
@@ -407,9 +405,7 @@ if __name__ == "__main__":
     try: bot.remove_webhook()
     except Exception as e: log.error(f"Remove webhook error: {e}")
     
-    # تشغيل البوت مع نظام الحماية من التوقف
     threading.Thread(target=start_polling, daemon=True).start()
     
-    # تشغيل الخادم
     port = int(os.environ.get("PORT", 7860))
     app.run(host="0.0.0.0", port=port)
