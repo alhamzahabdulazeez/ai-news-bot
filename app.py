@@ -35,7 +35,7 @@ bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="Markdown")
 genai.configure(api_key=GEMINI_API_KEY)
 
 # استخدام أحدث وأسرع نموذج
-llm_model = genai.GenerativeModel('gemini-2.5-flash')
+llm_model = genai.GenerativeModel('gemini-1.5-flash')
 
 USER_MEMORY = {}
 USER_STATE = {}
@@ -96,7 +96,7 @@ def search_github(query, limit=3):
 def tg_dorks(query):
     try:
         r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        return list(set(re.findall(r'href="(https://t.me/[^"]+)"', r.text)))[:5]
+        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
     except Exception as e:
         log.error(f"Dorking Error: {e}")
         return []
@@ -266,7 +266,7 @@ def core_message_orchestrator(msg):
     
     text = ""
     if msg.content_type == 'voice':
-        bot.reply_to(msg, "⚠️ عذراً، تحليل الصوت تم إيقافه حالياً لعدم توفر API Groq.")
+        bot.reply_to(msg, "⚠️ عذراً، تحليل الصوت تم إيقافه حالياً لعدم توفر مكتبة معالجة الصوت.")
         return
     else: 
         text = msg.text.strip()
@@ -345,8 +345,7 @@ def health_check():
 def incoming_webhook_catcher(uid):
     incoming_data = request.json or request.args
     try: 
-        bot.send_message(uid, f"🪝 *وصلت بيانات جديدة:*\n\n```json\n{incoming_data}\n
-```")
+        bot.send_message(uid, f"🪝 *وصلت بيانات جديدة:*\n\n```json\n{incoming_data}\n```")
     except Exception as e: log.error(f"Webhook Error: {e}")
     return "Captured Successfully", 200
 
