@@ -34,8 +34,30 @@ if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
 bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="Markdown")
 genai.configure(api_key=GEMINI_API_KEY)
 
-# استخدام النسخة المستقرة والمدعومة عالمياً لتجنب أي أخطاء
-llm_model = genai.GenerativeModel('gemini-pro')
+# ─────────────────────────────── الاكتشاف التلقائي للنموذج (لمنع خطأ 404 للأبد) ───────────────────────────
+# هذه الخوارزمية تبحث في حسابك عن النماذج المتاحة وتختار أفضلها تلقائياً
+SELECTED_MODEL_NAME = "gemini-1.5-flash" # خط الرجعة
+try:
+    available_models = []
+    for m in genai.list_models():
+        if 'generateContent' in m.supported_generation_methods:
+            available_models.append(m.name.replace('models/', ''))
+    
+    if available_models:
+        # نرتب الأولويات لأفضل النماذج المجانية والسريعة
+        for pref in ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.0-pro', 'gemini-pro']:
+            if pref in available_models:
+                SELECTED_MODEL_NAME = pref
+                break
+        else:
+            # إذا لم يجد الأسماء المعروفة، يختار أول نموذج صالح تولده جوجل
+            SELECTED_MODEL_NAME = available_models[0]
+            
+    log.info(f"✅ Auto-Selected AI Model: {SELECTED_MODEL_NAME}")
+except Exception as e:
+    log.error(f"⚠️ Failed to auto-discover models, using fallback: {e}")
+
+llm_model = genai.GenerativeModel(SELECTED_MODEL_NAME)
 
 # إيقاف فلاتر الحماية لضمان عدم توقف الذكاء الاصطناعي عند تحليل أدوات برمجية بأسماء غريبة
 SAFETY_SETTINGS = {
@@ -146,12 +168,11 @@ def daily_channel_publisher():
             "crewai"
         ]
         selected_query = random.choice(ai_topics)
-        repos = search_github(selected_query, limit=5) # سحب أهم 5 أدوات دفعة واحدة
+        repos = search_github(selected_query, limit=5)
         
         if not repos:
             return "⚠️ لم يتم العثور على أدوات جديدة في مستودعات GitHub حالياً."
             
-        # تجميع معلومات كل الأدوات في نص واحد
         tools_info = ""
         for i, repo in enumerate(repos, 1):
             name = repo['name']
@@ -167,10 +188,7 @@ def daily_channel_publisher():
             "تجنب الفصحى المعقدة والمقدمات الطويلة."
         )
         
-        # إرسال قائمة الأدوات للذكاء الاصطناعي لصياغتها
         msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
-        
-        # حماية ضد تجاوز الحد المسموح لطول رسالة التليكرام
         safe_msg = msg_content[:4090]
         bot.send_message(CHAT_ID, safe_msg, parse_mode="Markdown")
         
