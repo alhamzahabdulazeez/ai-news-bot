@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Groq & Llama-3 Edition - Crash Proof)
+Telegram AI OS — The Ultimate Masterpiece (Groq Auto-Discovery Edition - Crash Proof)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -36,6 +36,38 @@ if not TELEGRAM_TOKEN or not GROQ_API_KEY:
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 groq_client = Groq(api_key=GROQ_API_KEY)
 
+# ─────────────────────────────── الاكتشاف التلقائي لنموذج Groq ───────────────────────────
+# هذه الخوارزمية تجلب النماذج المتاحة "اليوم" وتمنع أخطاء الحذف للأبد
+def get_best_available_model():
+    try:
+        models = groq_client.models.list().data
+        available_ids = [m.id for m in models]
+        log.info(f"Available Groq Models today: {available_ids}")
+        
+        # قائمة أفضليات لأحدث النماذج وأسرعها (سيبحث عنها بالترتيب)
+        preferences = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "llama-3.1-70b-versatile",
+            "mixtral-8x7b-32768",
+            "gemma2-9b-it"
+        ]
+        
+        for pref in preferences:
+            if pref in available_ids:
+                return pref
+                
+        # إذا لم يجد أياً منها، سيأخذ أول نموذج يعمل في حسابك
+        if available_ids:
+            return available_ids[0]
+    except Exception as e:
+        log.error(f"Failed to fetch models: {e}")
+        
+    return "llama-3.3-70b-versatile" # خط الرجعة الأخير
+
+SELECTED_MODEL_NAME = get_best_available_model()
+log.info(f"✅ Auto-Selected AI Model: {SELECTED_MODEL_NAME}")
+
 USER_MEMORY = {}
 USER_STATE = {}
 USER_LIBRARY = {}
@@ -49,12 +81,12 @@ def _add_mem(uid, role, content):
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
 
-# ─────────────────────────────── محرك الذكاء الاصطناعي (Groq Llama-3) ───────────────────────────
+# ─────────────────────────────── محرك الذكاء الاصطناعي ───────────────────────────
 
 def ai_chat(system, user, temp=0.3):
     try:
         response = groq_client.chat.completions.create(
-            model="llama3-8b-8192", # أسرع نموذج مجاني متاح ومستقر
+            model=SELECTED_MODEL_NAME, # استخدام النموذج الديناميكي المستكشف
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
@@ -195,7 +227,7 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, "✅ حالة البوت: شغال ومستقر!\n\nالخادم والمهام المجدولة تعمل بكفاءة عالية (محرك Groq Llama-3).")
+    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر!\n\nيتم تشغيل محرك الذكاء الاصطناعي الآن عبر: {SELECTED_MODEL_NAME}")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
@@ -203,7 +235,7 @@ def handle_fetch(msg):
 
 @bot.message_handler(commands=["sendnews"])
 def handle_sendnews(msg):
-    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث 5 أدوات لبناء النشرة الإخبارية (عبر Groq)...")
+    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث 5 أدوات لبناء النشرة الإخبارية...")
     result = daily_channel_publisher()
     bot.reply_to(msg, result)
 
