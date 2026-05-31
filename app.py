@@ -310,6 +310,12 @@ def incoming_webhook_catcher(uid):
     except: pass
     return "Captured Successfully", 200
 
+# 🚀 الإضافة الجديدة: الرابط السري لتشغيل الأخبار من الخارج
+@app.route("/trigger_news")
+def trigger_news_manually():
+    threading.Thread(target=daily_channel_publisher).start()
+    return "تم إرسال أمر نشر الأخبار بنجاح!", 200
+
 if __name__ == "__main__":
     setup_menu()
     scheduler = BackgroundScheduler()
