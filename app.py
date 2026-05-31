@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Production Grade - Crash Proof)
+Telegram AI OS — The Ultimate Masterpiece (Groq & Llama-3 Edition - Crash Proof)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -9,7 +9,7 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, request
-import google.generativeai as genai
+from groq import Groq
 
 # استدعاءات آمنة للمكتبات
 try: from gtts import gTTS
@@ -23,47 +23,18 @@ except ImportError: YouTubeTranscriptApi = None
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("ai-os")
 
+# جلب المفاتيح من إعدادات Render
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 
-if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
-    log.critical("النظام متوقف: المفاتيح الأساسية (TELEGRAM_TOKEN أو GEMINI_API_KEY) مفقودة.")
+if not TELEGRAM_TOKEN or not GROQ_API_KEY:
+    log.critical("النظام متوقف: المفاتيح الأساسية (TELEGRAM_TOKEN أو GROQ_API_KEY) مفقودة.")
     sys.exit(1)
 
-# تم إيقاف الـ Markdown هنا لإنهاء مشكلة Error 400 (Can't parse entities) للأبد!
+# تم إيقاف الـ Markdown نهائياً لمنع أي أخطاء من تليكرام (Error 400)
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
-genai.configure(api_key=GEMINI_API_KEY)
-
-# ─────────────────────────────── الاكتشاف التلقائي للنموذج (لمنع خطأ 404 للأبد) ───────────────────────────
-SELECTED_MODEL_NAME = "gemini-1.5-flash"
-try:
-    available_models = []
-    for m in genai.list_models():
-        if 'generateContent' in m.supported_generation_methods:
-            available_models.append(m.name.replace('models/', ''))
-    
-    if available_models:
-        for pref in ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.0-pro', 'gemini-pro']:
-            if pref in available_models:
-                SELECTED_MODEL_NAME = pref
-                break
-        else:
-            SELECTED_MODEL_NAME = available_models[0]
-            
-    log.info(f"✅ Auto-Selected AI Model: {SELECTED_MODEL_NAME}")
-except Exception as e:
-    log.error(f"⚠️ Failed to auto-discover models, using fallback: {e}")
-
-llm_model = genai.GenerativeModel(SELECTED_MODEL_NAME)
-
-# إيقاف فلاتر الحماية
-SAFETY_SETTINGS = {
-    'HARM_CATEGORY_HARASSMENT': 'BLOCK_NONE',
-    'HARM_CATEGORY_HATE_SPEECH': 'BLOCK_NONE',
-    'HARM_CATEGORY_SEXUALLY_EXPLICIT': 'BLOCK_NONE',
-    'HARM_CATEGORY_DANGEROUS_CONTENT': 'BLOCK_NONE'
-}
+groq_client = Groq(api_key=GROQ_API_KEY)
 
 USER_MEMORY = {}
 USER_STATE = {}
@@ -78,20 +49,23 @@ def _add_mem(uid, role, content):
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
 
-# ─────────────────────────────── محرك الذكاء الاصطناعي ───────────────────────────
+# ─────────────────────────────── محرك الذكاء الاصطناعي (Groq Llama-3) ───────────────────────────
 
 def ai_chat(system, user, temp=0.3):
     try:
-        prompt = f"System: {system}\n\nUser: {user}"
-        response = llm_model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(temperature=temp),
-            safety_settings=SAFETY_SETTINGS
+        response = groq_client.chat.completions.create(
+            model="llama3-8b-8192", # أسرع نموذج مجاني متاح ومستقر
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            temperature=temp,
+            max_tokens=2500
         )
-        return response.text.strip()
+        return response.choices[0].message.content.strip()
     except Exception as e:
-        log.error(f"Gemini API Error: {e}")
-        return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي أثناء معالجة الطلب: {str(e)}"
+        log.error(f"Groq API Error: {e}")
+        return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي: {str(e)}"
 
 # ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 
@@ -187,9 +161,9 @@ def daily_channel_publisher():
         
         msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
         
-        # قص النص بأمان بدون الخوف من انهيار التنسيقات
+        # قص النص بأمان لتجنب تجاوز الحد المسموح في التليكرام
         safe_msg = msg_content[:4090]
-        bot.send_message(CHAT_ID, safe_msg) # تم الحذف من هنا أيضاً لتجنب الأخطاء
+        bot.send_message(CHAT_ID, safe_msg) 
         
         log.info(f"Published multiple news successfully. Topic: {selected_query}")
         return f"✅ تم بنجاح صيد ونشر نشرة إخبارية شاملة لـ 5 أدوات! (تصنيف البحث: {selected_query})"
@@ -221,7 +195,7 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, "✅ حالة البوت: شغال ومستقر!\n\nالخادم والمهام المجدولة تعمل بكفاءة عالية.")
+    bot.reply_to(msg, "✅ حالة البوت: شغال ومستقر!\n\nالخادم والمهام المجدولة تعمل بكفاءة عالية (محرك Groq Llama-3).")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
@@ -229,7 +203,7 @@ def handle_fetch(msg):
 
 @bot.message_handler(commands=["sendnews"])
 def handle_sendnews(msg):
-    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث 5 أدوات لبناء النشرة الإخبارية...")
+    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث 5 أدوات لبناء النشرة الإخبارية (عبر Groq)...")
     result = daily_channel_publisher()
     bot.reply_to(msg, result)
 
