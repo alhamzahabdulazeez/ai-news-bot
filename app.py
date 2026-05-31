@@ -37,6 +37,14 @@ genai.configure(api_key=GEMINI_API_KEY)
 # استخدام أحدث وأسرع نموذج
 llm_model = genai.GenerativeModel('gemini-1.5-flash')
 
+# إيقاف فلاتر الحماية لضمان عدم توقف الذكاء الاصطناعي عند تحليل أدوات برمجية بأسماء غريبة
+SAFETY_SETTINGS = {
+    'HARM_CATEGORY_HARASSMENT': 'BLOCK_NONE',
+    'HARM_CATEGORY_HATE_SPEECH': 'BLOCK_NONE',
+    'HARM_CATEGORY_SEXUALLY_EXPLICIT': 'BLOCK_NONE',
+    'HARM_CATEGORY_DANGEROUS_CONTENT': 'BLOCK_NONE'
+}
+
 USER_MEMORY = {}
 USER_STATE = {}
 USER_LIBRARY = {}
@@ -57,12 +65,13 @@ def ai_chat(system, user, temp=0.3):
         prompt = f"System: {system}\n\nUser: {user}"
         response = llm_model.generate_content(
             prompt,
-            generation_config=genai.types.GenerationConfig(temperature=temp)
+            generation_config=genai.types.GenerationConfig(temperature=temp),
+            safety_settings=SAFETY_SETTINGS
         )
         return response.text.strip()
     except Exception as e:
         log.error(f"Gemini API Error: {e}")
-        return "⚠️ حدث خطأ في محرك الذكاء الاصطناعي أثناء معالجة الطلب."
+        return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي أثناء معالجة الطلب: {str(e)}"
 
 # ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 
@@ -80,7 +89,7 @@ def read_web(url):
         log.error(f"Read Web Error: {e}")
         return "⚠️ خطأ في قراءة الرابط."
 
-def search_github(query, limit=3):
+def search_github(query, limit=5):
     headers = {"Accept": "application/vnd.github+json"}
     if os.environ.get("GITHUB_TOKEN"): 
         headers["Authorization"] = f"Bearer {os.environ.get('GITHUB_TOKEN')}"
@@ -122,6 +131,7 @@ def compare_repos(url1, url2):
 # ─────────────────────────────── نظام النشر التلقائي الذكي ──────────────────
 
 def daily_channel_publisher():
+    """يسحب أهم 5 أدوات وينشرها كنشرة أخبار شاملة"""
     if not CHAT_ID: 
         log.error("CHAT_ID is missing. Cannot publish news.")
         return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
@@ -133,33 +143,39 @@ def daily_channel_publisher():
             "autonomous-agent", 
             "multi-agent",
             "langchain",
-            "crewai",
-            "openai"
+            "crewai"
         ]
         selected_query = random.choice(ai_topics)
-        repos = search_github(selected_query, limit=15)
+        repos = search_github(selected_query, limit=5) # سحب أهم 5 أدوات دفعة واحدة
         
         if not repos:
             return "⚠️ لم يتم العثور على أدوات جديدة في مستودعات GitHub حالياً."
             
-        repo = random.choice(repos)
-        name = repo['name']
-        desc = repo.get('description', 'لا يوجد وصف متوفر.')
-        url = repo['html_url']
-        stars = repo.get('stargazers_count', 0)
+        # تجميع معلومات كل الأدوات في نص واحد
+        tools_info = ""
+        for i, repo in enumerate(repos, 1):
+            name = repo['name']
+            desc = repo.get('description', 'لا يوجد وصف متوفر.')
+            url = repo['html_url']
+            stars = repo.get('stargazers_count', 0)
+            tools_info += f"أداة رقم {i}:\nالاسم: {name}\nالوصف: {desc}\nالنجوم: {stars}\nالرابط: {url}\n\n"
         
         system_instruction = (
-            "أنت مهندس نظم خبير ومستشار ذكاء اصطناعي عراقي. اكتب منشوراً حماسياً، موجزاً، "
-            "ومليئاً بالمعلومات التقنية بلهجة عراقية عملية لقناتك على التليكرام تشرح فيها هذه الأداة "
-            "أو الوكيل الذكي (AI Agent/LLM) وكيف يخدم المطورين. "
-            "ممنوع الفصحى والمقدمات الفارغة. استخدم الرموز التعبيرية بحذر."
+            "أنت خبير ذكاء اصطناعي ومبرمج عراقي. اكتب 'نشرة أخبار تقنية شاملة' لقناتك على تليكرام. "
+            "المنشور يجب أن يستعرض *جميع* الأدوات في القائمة أدناه، اذكر اسم الأداة وفائدتها ورابطها. "
+            "اكتب بلهجة عراقية تقنية وحماسية، استخدم نقاطاً ورموزاً تعبيرية لترتيب المنشور بشكل جميل واحترافي. "
+            "تجنب الفصحى المعقدة والمقدمات الطويلة."
         )
-        user_prompt = f"الأداة: {name}\nالرابط: {url}\nالنجوم الكلية: {stars}\nالوصف الفني الأصلي: {desc}"
         
-        msg_content = ai_chat(system_instruction, user_prompt, temp=0.7)
-        bot.send_message(CHAT_ID, msg_content, parse_mode="Markdown")
-        log.info(f"Published news successfully. Repo: {name}")
-        return f"✅ تم بنجاح صيد ونشر أداة: {name} (تصنيف البحث: {selected_query})"
+        # إرسال قائمة الأدوات للذكاء الاصطناعي لصياغتها
+        msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
+        
+        # حماية ضد تجاوز الحد المسموح لطول رسالة التليكرام
+        safe_msg = msg_content[:4090]
+        bot.send_message(CHAT_ID, safe_msg, parse_mode="Markdown")
+        
+        log.info(f"Published multiple news successfully. Topic: {selected_query}")
+        return f"✅ تم بنجاح صيد ونشر نشرة إخبارية شاملة لـ 5 أدوات! (تصنيف البحث: {selected_query})"
     except Exception as e:
         log.error(f"Publisher Error: {e}")
         return f"❌ فشل نظام الصيد التلقائي: {str(e)}"
@@ -196,7 +212,7 @@ def handle_fetch(msg):
 
 @bot.message_handler(commands=["sendnews"])
 def handle_sendnews(msg):
-    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث أدوات ووكلاء الذكاء الاصطناعي...")
+    bot.reply_to(msg, "⏳ جاري فحص مستودعات جيت هاب واقتناص أحدث 5 أدوات لبناء النشرة الإخبارية...")
     result = daily_channel_publisher()
     bot.reply_to(msg, result)
 
