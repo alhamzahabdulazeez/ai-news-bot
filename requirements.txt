@@ -7,3 +7,4 @@ Flask==3.0.3
 gTTS
 PyPDF2
 youtube-transcript-api
+google-generativeai
