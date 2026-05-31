@@ -34,8 +34,8 @@ if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
 bot = telebot.TeleBot(TELEGRAM_TOKEN, parse_mode="Markdown")
 genai.configure(api_key=GEMINI_API_KEY)
 
-# استخدام أحدث وأسرع نموذج
-llm_model = genai.GenerativeModel('gemini-1.5-flash')
+# استخدام النسخة المستقرة والمدعومة عالمياً لتجنب أي أخطاء
+llm_model = genai.GenerativeModel('gemini-pro')
 
 # إيقاف فلاتر الحماية لضمان عدم توقف الذكاء الاصطناعي عند تحليل أدوات برمجية بأسماء غريبة
 SAFETY_SETTINGS = {
