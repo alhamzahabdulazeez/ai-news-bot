@@ -1,8 +1,8 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Webhook Edition + AllOrigins Proxy Hunter)
+Telegram AI OS — The Ultimate Masterpiece (Webhook + PullPush API - Bulletproof)
 """
-import logging, os, sys, threading, time, re, io, requests, random, json
+import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
 from datetime import datetime
 import telebot
@@ -144,28 +144,35 @@ def deals_hunter_publisher():
     if not CHAT_ID: 
         return "❌ CHAT_ID مفقود."
     
-    subreddits = ["softwaredeals", "freebies", "AppHookup"]
+    subreddits = ["softwaredeals", "freebies", "AppHookup", "macapps"]
     selected_sub = random.choice(subreddits)
     
-    # استخدام AllOrigins كبروكسي قوي لتجاوز جدار حماية Reddit
-    reddit_json_url = f"https://www.reddit.com/r/{selected_sub}/new.json?limit=10"
-    proxy_url = f"https://api.allorigins.win/raw?url={quote(reddit_json_url)}"
+    # استخدام PullPush API: مصدر مفتوح مخصص للروبوتات ولا يحوي جدار حماية (بديل قوي لـ Reddit)
+    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=10"
     
     try:
-        response = requests.get(proxy_url, timeout=15)
-        response.raise_for_status()
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/4.0"}
+        response = requests.get(api_url, headers=headers, timeout=20)
         
-        posts = response.json().get("data", {}).get("children", [])
+        # درع الحماية: لمنع خطأ Expecting value في حال تعطل المصدر
+        try:
+            data = response.json()
+        except ValueError:
+            return f"⚠️ المصدر أرجع بيانات غير مقروءة مؤقتاً. سيتم المحاولة لاحقاً بشكل تلقائي."
+            
+        posts = data.get("data", [])
         if not posts: 
-            return f"⚠️ لم يتم العثور على بيانات في {selected_sub} حالياً."
+            return f"⚠️ لم يتم العثور على عروض جديدة في قسم ({selected_sub}) حالياً."
             
         deals_raw_text = ""
         for post in posts:
-            post_data = post.get("data", {})
-            title = post_data.get("title", "")
-            link = post_data.get("url", "")
+            title = post.get("title", "")
+            link = post.get("url", "")
             deals_raw_text += f"العنوان: {title}\nالرابط: {link}\n\n"
             
+        if not deals_raw_text.strip():
+            return "⚠️ لا توجد عروض قابلة للفلترة حالياً."
+
         system_instruction = (
             "أنت خبير تقني وصياد صفقات عراقي. استلمت قائمة من العروض. "
             "استخرج **فقط** العروض المجانية الحقيقية أو التخفيضات الممتازة الخاصة بالبرامج، "
@@ -178,14 +185,16 @@ def deals_hunter_publisher():
         filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.2)
         
         if filtered_deal_msg.strip() == "NULL": 
-            return f"⚠️ لم يتم العثور على عروض تقنية حقيقية اليوم في قسم ({selected_sub})."
+            return f"⚠️ تم مسح ({selected_sub}) ولم يتم العثور على عروض تقنية حقيقية اليوم."
             
         bot.send_message(CHAT_ID, filtered_deal_msg[:4090])
         return f"✅ تم صيد ونشر عرض تقني مجاني في القناة بنجاح! ({selected_sub})"
         
+    except requests.exceptions.RequestException:
+        return f"⚠️ فشل الاتصال بخادم صيد العروض (مشكلة في الشبكة)."
     except Exception as e: 
         log.error(f"Deals Hunter Error: {e}")
-        return f"❌ فشل محرك صيد العروض: {str(e)}"
+        return f"❌ حدث خطأ داخلي أثناء معالجة العروض."
 
 # ─────────────────────────────── واجهة التليكرام والقائمة ─────────────────────────────
 def setup_menu():
@@ -210,7 +219,7 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (عبر نظام Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط (AllOrigins Proxy)")
+    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط (PullPush API)")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
@@ -223,7 +232,7 @@ def handle_sendnews(msg):
 
 @bot.message_handler(commands=["senddeals"])
 def handle_senddeals(msg):
-    bot.reply_to(msg, "⏳ جاري مسح الويب عبر البروكسي وتفعيل محرك الذكاء لفلترة العروض...")
+    bot.reply_to(msg, "⏳ جاري مسح الويب وتفعيل محرك الذكاء لفلترة العروض والاشتراكات...")
     bot.reply_to(msg, deals_hunter_publisher())
 
 @bot.message_handler(commands=["start", "blueprint", "prompt", "debate", "podcast", "library", "compare", "search_tg", "webhook", "chat"])
