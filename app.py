@@ -1,8 +1,8 @@
 # filepath: app.py
 """
-Telegram AI OS — Production Grade (Webhook & RSS Proxy Edition)
+Telegram AI OS — The Ultimate Masterpiece (Webhook Edition + AllOrigins Proxy Hunter)
 """
-import logging, os, sys, time, re, io, requests, random
+import logging, os, sys, threading, time, re, io, requests, random, json
 from urllib.parse import quote
 from datetime import datetime
 import telebot
@@ -11,7 +11,6 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, request
 from groq import Groq
 
-# استدعاءات آمنة للمكتبات
 try: from gtts import gTTS
 except ImportError: gTTS = None
 try: import PyPDF2
@@ -28,7 +27,7 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 
 if not TELEGRAM_TOKEN or not GROQ_API_KEY:
-    log.critical("النظام متوقف: المفاتيح الأساسية (TELEGRAM_TOKEN أو GROQ_API_KEY) مفقودة.")
+    log.critical("النظام متوقف: المفاتيح الأساسية مفقودة.")
     sys.exit(1)
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -68,7 +67,6 @@ def _add_mem(uid, role, content):
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
 
-# ─────────────────────────────── محرك الذكاء الاصطناعي ───────────────────────────
 def ai_chat(system, user, temp=0.3):
     try:
         response = groq_client.chat.completions.create(
@@ -81,7 +79,6 @@ def ai_chat(system, user, temp=0.3):
     except Exception as e:
         return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي: {str(e)}"
 
-# ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 def read_web(url):
     try:
         if "youtube.com" in url or "youtu.be" in url:
@@ -108,7 +105,7 @@ def search_github(query, limit=5):
 def tg_dorks(query):
     try:
         r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        return list(set(re.findall(r'href="(https://t.me/[^"]+)"', r.text)))[:5]
+        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
     except Exception: return []
 
 def semantic_tool_finder(user_problem):
@@ -126,7 +123,6 @@ def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
     return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني رأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
 
-# ─────────────────────────────── نظام النشر التلقائي الذكي والأخبار ──────────────────
 def daily_channel_publisher():
     if not CHAT_ID: return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
     try:
@@ -143,7 +139,7 @@ def daily_channel_publisher():
         return f"✅ تم بنجاح صيد ونشر نشرة إخبارية لـ 5 أدوات! (التصنيف: {selected_query})"
     except Exception as e: return f"❌ فشل النشر التلقائي: {str(e)}"
 
-# ─────────────────────────────── محرك صيد العروض (معمارية البروكسي الوسيط) ──────────────────
+# ─────────────────────────────── محرك صيد العروض والاشتراكات المجانية ──────────────────
 def deals_hunter_publisher():
     if not CHAT_ID: 
         return "❌ CHAT_ID مفقود."
@@ -151,26 +147,23 @@ def deals_hunter_publisher():
     subreddits = ["softwaredeals", "freebies", "AppHookup"]
     selected_sub = random.choice(subreddits)
     
-    # تحويل المعمارية: استخدام RSS وتمريره عبر Proxy لتجاوز جدار حماية Reddit وحظر الـ IP
-    reddit_rss_url = f"https://www.reddit.com/r/{selected_sub}/new.rss"
-    proxy_url = f"https://api.rss2json.com/v1/api.json?rss_url={quote(reddit_rss_url)}"
+    # استخدام AllOrigins كبروكسي قوي لتجاوز جدار حماية Reddit
+    reddit_json_url = f"https://www.reddit.com/r/{selected_sub}/new.json?limit=10"
+    proxy_url = f"https://api.allorigins.win/raw?url={quote(reddit_json_url)}"
     
     try:
         response = requests.get(proxy_url, timeout=15)
         response.raise_for_status()
         
-        data = response.json()
-        if data.get("status") != "ok":
-            return "⚠️ فشل جلب البيانات من البروكسي الوسيط."
-            
-        items = data.get("items", [])
-        if not items: 
-            return "⚠️ لم يتم العثور على بيانات في Reddit حالياً."
+        posts = response.json().get("data", {}).get("children", [])
+        if not posts: 
+            return f"⚠️ لم يتم العثور على بيانات في {selected_sub} حالياً."
             
         deals_raw_text = ""
-        for item in items[:10]:
-            title = item.get("title", "")
-            link = item.get("link", "")
+        for post in posts:
+            post_data = post.get("data", {})
+            title = post_data.get("title", "")
+            link = post_data.get("url", "")
             deals_raw_text += f"العنوان: {title}\nالرابط: {link}\n\n"
             
         system_instruction = (
@@ -217,7 +210,7 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (عبر نظام Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط عبر البروكسي")
+    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (عبر نظام Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط (AllOrigins Proxy)")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
@@ -230,7 +223,7 @@ def handle_sendnews(msg):
 
 @bot.message_handler(commands=["senddeals"])
 def handle_senddeals(msg):
-    bot.reply_to(msg, "⏳ جاري مسح الويب وتفعيل محرك الذكاء لفلترة العروض والاشتراكات المجانية...")
+    bot.reply_to(msg, "⏳ جاري مسح الويب عبر البروكسي وتفعيل محرك الذكاء لفلترة العروض...")
     bot.reply_to(msg, deals_hunter_publisher())
 
 @bot.message_handler(commands=["start", "blueprint", "prompt", "debate", "podcast", "library", "compare", "search_tg", "webhook", "chat"])
@@ -346,7 +339,6 @@ def save_tool_to_library(call):
     USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
     bot.answer_callback_query(call.id, "✅ تم حفظ الأداة!")
 
-# ─────────────────────── الخادم وتأمين الـ Webhook ───────────────────────────
 app = Flask(__name__)
 
 @app.route("/")
