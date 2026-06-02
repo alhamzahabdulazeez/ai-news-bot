@@ -1,8 +1,8 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Webhook Edition - 100% Crash Proof)
+Telegram AI OS — Production Grade (Webhook & RSS Proxy Edition)
 """
-import logging, os, sys, threading, time, re, io, requests, random
+import logging, os, sys, time, re, io, requests, random
 from urllib.parse import quote
 from datetime import datetime
 import telebot
@@ -11,6 +11,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from flask import Flask, request
 from groq import Groq
 
+# استدعاءات آمنة للمكتبات
 try: from gtts import gTTS
 except ImportError: gTTS = None
 try: import PyPDF2
@@ -24,7 +25,6 @@ log = logging.getLogger("ai-os")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-# جلب رابط السيرفر لربط الويب هوك تلقائياً
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 
 if not TELEGRAM_TOKEN or not GROQ_API_KEY:
@@ -68,6 +68,7 @@ def _add_mem(uid, role, content):
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
 
+# ─────────────────────────────── محرك الذكاء الاصطناعي ───────────────────────────
 def ai_chat(system, user, temp=0.3):
     try:
         response = groq_client.chat.completions.create(
@@ -80,6 +81,7 @@ def ai_chat(system, user, temp=0.3):
     except Exception as e:
         return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي: {str(e)}"
 
+# ─────────────────────────────── الأدوَات والخدمات ─────────────────────────────
 def read_web(url):
     try:
         if "youtube.com" in url or "youtu.be" in url:
@@ -90,7 +92,7 @@ def read_web(url):
             return " ".join([t['text'] for t in ts])[:8000]
         r = requests.get(url, timeout=10)
         return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', r.text))[:8000]
-    except Exception as e: 
+    except Exception: 
         return "⚠️ خطأ في قراءة الرابط."
 
 def search_github(query, limit=5):
@@ -106,7 +108,7 @@ def search_github(query, limit=5):
 def tg_dorks(query):
     try:
         r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
+        return list(set(re.findall(r'href="(https://t.me/[^"]+)"', r.text)))[:5]
     except Exception: return []
 
 def semantic_tool_finder(user_problem):
@@ -124,6 +126,7 @@ def compare_repos(url1, url2):
     r1, r2 = read_web(url1), read_web(url2)
     return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني رأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
 
+# ─────────────────────────────── نظام النشر التلقائي الذكي والأخبار ──────────────────
 def daily_channel_publisher():
     if not CHAT_ID: return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
     try:
@@ -140,28 +143,58 @@ def daily_channel_publisher():
         return f"✅ تم بنجاح صيد ونشر نشرة إخبارية لـ 5 أدوات! (التصنيف: {selected_query})"
     except Exception as e: return f"❌ فشل النشر التلقائي: {str(e)}"
 
+# ─────────────────────────────── محرك صيد العروض (معمارية البروكسي الوسيط) ──────────────────
 def deals_hunter_publisher():
-    if not CHAT_ID: return "❌ CHAT_ID مفقود."
+    if not CHAT_ID: 
+        return "❌ CHAT_ID مفقود."
+    
     subreddits = ["softwaredeals", "freebies", "AppHookup"]
     selected_sub = random.choice(subreddits)
-    url = f"https://www.reddit.com/r/{selected_sub}/new.json?limit=10"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-OS-Hunter/1.0"}
+    
+    # تحويل المعمارية: استخدام RSS وتمريره عبر Proxy لتجاوز جدار حماية Reddit وحظر الـ IP
+    reddit_rss_url = f"https://www.reddit.com/r/{selected_sub}/new.rss"
+    proxy_url = f"https://api.rss2json.com/v1/api.json?rss_url={quote(reddit_rss_url)}"
+    
     try:
-        response = requests.get(url, headers=headers, timeout=15)
+        response = requests.get(proxy_url, timeout=15)
         response.raise_for_status()
-        posts = response.json().get("data", {}).get("children", [])
-        if not posts: return "⚠️ لم يتم العثور على بيانات في Reddit حالياً."
+        
+        data = response.json()
+        if data.get("status") != "ok":
+            return "⚠️ فشل جلب البيانات من البروكسي الوسيط."
+            
+        items = data.get("items", [])
+        if not items: 
+            return "⚠️ لم يتم العثور على بيانات في Reddit حالياً."
+            
         deals_raw_text = ""
-        for post in posts:
-            data = post.get("data", {})
-            deals_raw_text += f"العنوان: {data.get('title', '')}\nالرابط: {data.get('url', '')}\n\n"
-        system_instruction = "أنت خبير تقني وصياد صفقات عراقي. استلمت قائمة من العروض. استخرج **فقط** العروض المجانية الحقيقية أو التخفيضات الممتازة الخاصة بالبرامج، الذكاء الاصطناعي، والاشتراكات. إذا وجدت عرضاً حقيقياً، اكتب منشوراً تنبيهياً لقناتك بلهجة عراقية تذكر فيه العرض والرابط. إذا لم تجد أي عرض تقني مجاني، أجب بكلمة 'NULL' فقط. ⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
+        for item in items[:10]:
+            title = item.get("title", "")
+            link = item.get("link", "")
+            deals_raw_text += f"العنوان: {title}\nالرابط: {link}\n\n"
+            
+        system_instruction = (
+            "أنت خبير تقني وصياد صفقات عراقي. استلمت قائمة من العروض. "
+            "استخرج **فقط** العروض المجانية الحقيقية أو التخفيضات الممتازة الخاصة بالبرامج، "
+            "الذكاء الاصطناعي، والاشتراكات التقنية. تجاهل الإعلانات الكاذبة وأي محتوى غير تقني تماماً. "
+            "إذا وجدت عرضاً حقيقياً، اكتب منشوراً تنبيهياً لقناتك بلهجة عراقية صارمة تذكر فيه العرض والرابط. "
+            "إذا لم تجد أي عرض تقني مجاني، أجب بكلمة 'NULL' فقط وبدون أي نص إضافي. "
+            "⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
+        )
+        
         filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.2)
-        if filtered_deal_msg.strip() == "NULL": return "⚠️ لم يتم العثور على عروض تقنية حقيقية اليوم."
+        
+        if filtered_deal_msg.strip() == "NULL": 
+            return f"⚠️ لم يتم العثور على عروض تقنية حقيقية اليوم في قسم ({selected_sub})."
+            
         bot.send_message(CHAT_ID, filtered_deal_msg[:4090])
-        return "✅ تم صيد ونشر عرض تقني مجاني في القناة!"
-    except Exception as e: return f"❌ فشل محرك صيد العروض: {str(e)}"
+        return f"✅ تم صيد ونشر عرض تقني مجاني في القناة بنجاح! ({selected_sub})"
+        
+    except Exception as e: 
+        log.error(f"Deals Hunter Error: {e}")
+        return f"❌ فشل محرك صيد العروض: {str(e)}"
 
+# ─────────────────────────────── واجهة التليكرام والقائمة ─────────────────────────────
 def setup_menu():
     try:
         bot.set_my_commands([
@@ -184,7 +217,7 @@ def setup_menu():
 
 @bot.message_handler(commands=["status"])
 def handle_status(msg):
-    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (عبر نظام Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط")
+    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (عبر نظام Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط عبر البروكسي")
 
 @bot.message_handler(commands=["fetch"])
 def handle_fetch(msg):
@@ -313,13 +346,13 @@ def save_tool_to_library(call):
     USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
     bot.answer_callback_query(call.id, "✅ تم حفظ الأداة!")
 
+# ─────────────────────── الخادم وتأمين الـ Webhook ───────────────────────────
 app = Flask(__name__)
 
 @app.route("/")
 def health_check(): 
     return "AI OS Webhook is Active!", 200
 
-# مسار لاستقبال البيانات الخارجية (n8n/make)
 @app.route("/catch/<int:uid>", methods=['POST', 'GET'])
 def incoming_webhook_catcher(uid):
     incoming_data = request.json or request.args
@@ -327,7 +360,6 @@ def incoming_webhook_catcher(uid):
     except Exception: pass
     return "Captured", 200
 
-# مسار الـ Webhook الخاص بتليكرام (آمن تماماً)
 @app.route(f"/{TELEGRAM_TOKEN}", methods=['POST'])
 def telegram_webhook():
     if request.headers.get('content-type') == 'application/json':
@@ -344,7 +376,6 @@ if __name__ == "__main__":
     scheduler.add_job(deals_hunter_publisher, 'interval', hours=12)
     scheduler.start()
     
-    # 💥 هنا يتم ربط تليكرام بالسيرفر الخاص بك إجبارياً 💥
     try:
         bot.remove_webhook()
         time.sleep(1)
