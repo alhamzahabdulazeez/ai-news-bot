@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Webhook + PullPush API - Bulletproof)
+Telegram AI OS — The Ultimate Masterpiece (Webhook + AI Deals Explainer + Voice & Build Modules)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -33,7 +33,7 @@ if not TELEGRAM_TOKEN or not GROQ_API_KEY:
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 groq_client = Groq(api_key=GROQ_API_KEY)
 
-# ─────────────────────────────── الاكتشاف التلقائي لنموذج Groq ───────────────────────────
+# ─────────────────────────────── الاكتشاف التلقائي للنماذج ───────────────────────────
 def get_best_available_model():
     try:
         models = groq_client.models.list().data
@@ -42,15 +42,12 @@ def get_best_available_model():
             "llama-3.3-70b-versatile",
             "llama-3.1-8b-instant",
             "llama-3.1-70b-versatile",
-            "mixtral-8x7b-32768",
-            "gemma2-9b-it"
+            "mixtral-8x7b-32768"
         ]
         for pref in preferences:
             if pref in available_ids: return pref
         if available_ids: return available_ids[0]
-    except Exception as e:
-        log.error(f"Failed to fetch models: {e}")
-    return "llama-3.3-70b-versatile"
+    except Exception: return "llama-3.3-70b-versatile"
 
 SELECTED_MODEL_NAME = get_best_available_model()
 
@@ -67,6 +64,7 @@ def _add_mem(uid, role, content):
     m.append({"role": role, "content": content})
     if len(m) > 12: m.pop(0)
 
+# ─────────────────────────────── محركات الذكاء (نص + صوت) ───────────────────────────
 def ai_chat(system, user, temp=0.3):
     try:
         response = groq_client.chat.completions.create(
@@ -79,6 +77,21 @@ def ai_chat(system, user, temp=0.3):
     except Exception as e:
         return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي: {str(e)}"
 
+def transcribe_audio(file_bytes):
+    try:
+        # استخدام محرك Whisper-v3 السريع جداً من Groq
+        transcription = groq_client.audio.transcriptions.create(
+            file=("voice.ogg", file_bytes),
+            model="whisper-large-v3",
+            response_format="text",
+            language="ar"
+        )
+        return transcription
+    except Exception as e:
+        log.error(f"Whisper Error: {e}")
+        return None
+
+# ─────────────────────────────── دوال القراءة والبحث ─────────────────────────────
 def read_web(url):
     try:
         if "youtube.com" in url or "youtu.be" in url:
@@ -89,8 +102,7 @@ def read_web(url):
             return " ".join([t['text'] for t in ts])[:8000]
         r = requests.get(url, timeout=10)
         return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', r.text))[:8000]
-    except Exception: 
-        return "⚠️ خطأ في قراءة الرابط."
+    except Exception: return "⚠️ خطأ في قراءة الرابط."
 
 def search_github(query, limit=5):
     headers = {"Accept": "application/vnd.github+json"}
@@ -102,27 +114,7 @@ def search_github(query, limit=5):
         return r.json().get("items", [])
     except Exception: return []
 
-def tg_dorks(query):
-    try:
-        r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
-    except Exception: return []
-
-def semantic_tool_finder(user_problem):
-    query = ai_chat("Return strictly 2 or 3 english keywords separated by space for a github search based on the user request. NO intro, NO extra text.", user_problem)
-    repos = search_github(query, 3)
-    if not repos: return ai_chat("أنت خبير أدوات ذكاء اصطناعي ومستشار تقني عراقي. اقترح أفضل الحلول المتاحة عالمياً واشرحها بلهجة عراقية عملية.", user_problem)
-    info = "\n".join([f"{r['name']}: {r['description']} ({r['html_url']})" for r in repos])
-    return ai_chat("أنت مستشار تقني عراقي. اشرح للمستخدم بلهجة عراقية كيف تحل أفضل أداة من هذه القائمة مشكلته بالضبط مع ذكر الرابط.", f"المشكلة: {user_problem}\nالأدوات المتاحة:\n{info}")
-
-def debate_idea(idea):
-    sys_prompt = "أنت 3 خبراء (مبرمج عبقري، مسوق محنك، ومستثمر بخيل). تناقشوا حول فكرة المشروع التالية بلهجة عراقية، كل خبير يطرح رأيه الصارم وانتقاده، وفي النهاية اعطني الخلاصة والقرار."
-    return ai_chat(sys_prompt, idea, 0.5)
-
-def compare_repos(url1, url2):
-    r1, r2 = read_web(url1), read_web(url2)
-    return ai_chat("قارن بين هاتين الأداتين من حيث الميزات، العيوب، وسهولة الاستخدام. أعطني رأيك النهائي.", f"أداة أولى: {r1[:3000]}\nأداة ثانية: {r2[:3000]}")
-
+# ─────────────────────────────── الأخبار ورادار العروض ───────────────────────────
 def daily_channel_publisher():
     if not CHAT_ID: return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
     try:
@@ -136,65 +128,51 @@ def daily_channel_publisher():
         system_instruction = "أنت خبير ذكاء اصطناعي ومبرمج عراقي. اكتب 'نشرة أخبار تقنية شاملة' لقناتك على تليكرام. المنشور يجب أن يستعرض جميع الأدوات، اذكر اسم الأداة وفائدتها ورابطها. اكتب بلهجة عراقية تقنية وحماسية. استخدم الرموز التعبيرية. ⚠️ ممنوع استخدام علامات النجمة أو الشارحة (Markdown)."
         msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
         bot.send_message(CHAT_ID, msg_content[:4090]) 
-        return f"✅ تم بنجاح صيد ونشر نشرة إخبارية لـ 5 أدوات! (التصنيف: {selected_query})"
-    except Exception as e: return f"❌ فشل النشر التلقائي: {str(e)}"
+        return f"✅ تم صيد ونشر النشرة اليومية! ({selected_query})"
+    except Exception as e: return f"❌ فشل النشر: {str(e)}"
 
-# ─────────────────────────────── محرك صيد العروض والاشتراكات المجانية ──────────────────
 def deals_hunter_publisher():
-    if not CHAT_ID: 
-        return "❌ CHAT_ID مفقود."
+    if not CHAT_ID: return "❌ CHAT_ID مفقود."
     
-    subreddits = ["softwaredeals", "freebies", "AppHookup", "macapps"]
+    subreddits = ["softwaredeals", "AItools", "ArtificialInteligence", "OpenAI", "ClaudeAI"]
     selected_sub = random.choice(subreddits)
-    
-    # استخدام PullPush API: مصدر مفتوح مخصص للروبوتات ولا يحوي جدار حماية (بديل قوي لـ Reddit)
-    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=10"
+    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=15"
     
     try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/4.0"}
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/5.0"}
         response = requests.get(api_url, headers=headers, timeout=20)
         
-        # درع الحماية: لمنع خطأ Expecting value في حال تعطل المصدر
-        try:
-            data = response.json()
-        except ValueError:
-            return f"⚠️ المصدر أرجع بيانات غير مقروءة مؤقتاً. سيتم المحاولة لاحقاً بشكل تلقائي."
+        try: data = response.json()
+        except ValueError: return f"⚠️ المصدر أرجع بيانات غير مقروءة مؤقتاً."
             
         posts = data.get("data", [])
-        if not posts: 
-            return f"⚠️ لم يتم العثور على عروض جديدة في قسم ({selected_sub}) حالياً."
+        if not posts: return f"⚠️ لم يتم العثور على عروض في ({selected_sub})."
             
         deals_raw_text = ""
         for post in posts:
-            title = post.get("title", "")
-            link = post.get("url", "")
-            deals_raw_text += f"العنوان: {title}\nالرابط: {link}\n\n"
+            deals_raw_text += f"العنوان: {post.get('title', '')}\nالرابط: {post.get('url', '')}\n\n"
             
-        if not deals_raw_text.strip():
-            return "⚠️ لا توجد عروض قابلة للفلترة حالياً."
+        if not deals_raw_text.strip(): return "⚠️ لا توجد عروض قابلة للفلترة."
 
+        # البرومبت المحدث: صارم لاختيار الـ AI فقط، ويطلب الشرح مع العرض
         system_instruction = (
-            "أنت خبير تقني وصياد صفقات عراقي. استلمت قائمة من العروض. "
-            "استخرج **فقط** العروض المجانية الحقيقية أو التخفيضات الممتازة الخاصة بالبرامج، "
-            "الذكاء الاصطناعي، والاشتراكات التقنية. تجاهل الإعلانات الكاذبة وأي محتوى غير تقني تماماً. "
-            "إذا وجدت عرضاً حقيقياً، اكتب منشوراً تنبيهياً لقناتك بلهجة عراقية صارمة تذكر فيه العرض والرابط. "
-            "إذا لم تجد أي عرض تقني مجاني، أجب بكلمة 'NULL' فقط وبدون أي نص إضافي. "
+            "أنت خبير تقني وصياد صفقات عراقي صارم جداً. استلمت قائمة من الأخبار والعروض. "
+            "مهمتك الوحيدة هي استخراج العروض الخاصة **بأدوات وخدمات واشتراكات الذكاء الاصطناعي (AI) حصراً فقط**. "
+            "⚠️ تحذير شديد: إياك أن تذكر أي عروض لتطبيقات الموبايل (iOS/Android)، أو الألعاب، أو البرامج العادية. "
+            "إذا لم تجد أي عرض يخص الذكاء الاصطناعي حصراً، يجب أن تجيب بكلمة 'NULL' فقط وبدون أي حرف إضافي. "
+            "إذا وجدت عرض ذكاء اصطناعي، اكتب منشوراً تنبيهياً لقناتك بلهجة عراقية. **المنشور يجب أن يحتوي على: 1. اسم الأداة، 2. شرح مبسط ومختصر جداً عن فائدتها (شنو تسوي وشلون تفيدنا)، 3. الرابط.** "
             "⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
         )
         
-        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.2)
+        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.1)
         
         if filtered_deal_msg.strip() == "NULL": 
-            return f"⚠️ تم مسح ({selected_sub}) ولم يتم العثور على عروض تقنية حقيقية اليوم."
+            return f"⚠️ تم مسح ({selected_sub}) ولم يتم العثور على عروض (AI) حقيقية."
             
         bot.send_message(CHAT_ID, filtered_deal_msg[:4090])
-        return f"✅ تم صيد ونشر عرض تقني مجاني في القناة بنجاح! ({selected_sub})"
+        return f"✅ تم صيد ونشر عرض (AI مع شرح) بنجاح! ({selected_sub})"
         
-    except requests.exceptions.RequestException:
-        return f"⚠️ فشل الاتصال بخادم صيد العروض (مشكلة في الشبكة)."
-    except Exception as e: 
-        log.error(f"Deals Hunter Error: {e}")
-        return f"❌ حدث خطأ داخلي أثناء معالجة العروض."
+    except Exception as e: return f"❌ خطأ داخلي أثناء صيد العروض: {str(e)}"
 
 # ─────────────────────────────── واجهة التليكرام والقائمة ─────────────────────────────
 def setup_menu():
@@ -202,40 +180,31 @@ def setup_menu():
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر"),
-            BotCommand("sendnews", "📤 نشر الأخبار"),
-            BotCommand("senddeals", "🎁 البحث عن عروض مجانية"),
-            BotCommand("fetch", "📦 سحب مشروع"),
-            BotCommand("blueprint", "⚙️ خريطة أتمتة"),
+            BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
+            BotCommand("senddeals", "🎁 صيد عروض الذكاء الاصطناعي"),
+            BotCommand("build", "🏗️ مهندس المشاريع وخرائط العمل"),
+            BotCommand("fetch", "📦 سحب كود مشروع"),
             BotCommand("prompt", "🎯 مهندس الأوامر"), 
-            BotCommand("debate", "⚖️ نقاش المستشارين"),
-            BotCommand("podcast", "🎙️ بودكاست صوتي"), 
             BotCommand("library", "🔖 مكتبتي"),
-            BotCommand("compare", "📊 مقارنة أدوات"), 
-            BotCommand("search_tg", "🔍 بحث تليكرام"),
             BotCommand("webhook", "🪝 رابط Webhook"), 
-            BotCommand("chat", "💬 دردشة")
+            BotCommand("chat", "💬 دردشة عادية")
         ])
     except Exception: pass
 
-@bot.message_handler(commands=["status"])
-def handle_status(msg):
-    bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (Webhook)!\n\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nمحرك الصفقات: نشط (PullPush API)")
+@bot.message_handler(commands=["status", "fetch", "sendnews", "senddeals"])
+def fast_commands(msg):
+    cmd = msg.text.split('@')[0].replace("/", "")
+    if cmd == "status":
+        bot.reply_to(msg, f"✅ حالة البوت: شغال (Webhook)\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nالمستمع الصوتي: نشط 🎙️\nمهندس المشاريع: نشط 🏗️")
+    elif cmd == "fetch": bot.reply_to(msg, "📦 أرسل لي رابط أي مستودع GitHub لسحبه.")
+    elif cmd == "sendnews":
+        bot.reply_to(msg, "⏳ جاري فحص GitHub لاقتناص الأدوات...")
+        bot.reply_to(msg, daily_channel_publisher())
+    elif cmd == "senddeals":
+        bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة عروض الـ AI وكتابة شرح لها...")
+        bot.reply_to(msg, deals_hunter_publisher())
 
-@bot.message_handler(commands=["fetch"])
-def handle_fetch(msg):
-    bot.reply_to(msg, "📦 أداة سحب المشاريع:\nأرسل لي رابط أي مستودع GitHub.")
-
-@bot.message_handler(commands=["sendnews"])
-def handle_sendnews(msg):
-    bot.reply_to(msg, "⏳ جاري فحص GitHub لاقتناص الأدوات...")
-    bot.reply_to(msg, daily_channel_publisher())
-
-@bot.message_handler(commands=["senddeals"])
-def handle_senddeals(msg):
-    bot.reply_to(msg, "⏳ جاري مسح الويب وتفعيل محرك الذكاء لفلترة العروض والاشتراكات...")
-    bot.reply_to(msg, deals_hunter_publisher())
-
-@bot.message_handler(commands=["start", "blueprint", "prompt", "debate", "podcast", "library", "compare", "search_tg", "webhook", "chat"])
+@bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat"])
 def cmd_handler(msg):
     uid = msg.from_user.id
     cmd = msg.text.split('@')[0].replace("/", "")
@@ -245,14 +214,16 @@ def cmd_handler(msg):
         bot.reply_to(msg, "🔖 الأدوات المحفوظة:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
         USER_STATE[uid] = "chat"
     elif cmd == "webhook":
-        bot.reply_to(msg, f"🪝 الـ Webhook الخاص بك (لاستقبال البيانات):\n{RENDER_URL}/catch/{uid}")
+        bot.reply_to(msg, f"🪝 الـ Webhook الخاص بك:\n{RENDER_URL}/catch/{uid}")
         USER_STATE[uid] = "chat"
+    elif cmd == "build":
+        bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
     else:
         bot.reply_to(msg, f"⚙️ تم تفعيل وضع: {cmd.upper()}\nأرسل طلبك الآن.")
 
 @bot.message_handler(func=lambda msg: msg.text and "github.com/" in msg.text and not msg.text.startswith("/"))
 def handle_github_link(msg):
-    bot.reply_to(msg, "⏳ جاري سحب الأكواد...")
+    bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
     try:
         match = re.search(r"github\.com/([\w-]+/[\w.-]+)", msg.text)
         if match:
@@ -260,16 +231,21 @@ def handle_github_link(msg):
             gitingest_url = f"https://gitingest.com/raw/{repo_path}"
             r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             r.raise_for_status()
+            
+            # قراءة المستودع وتحليله (Deep Research)
+            code_content = r.text[:12000] # نأخذ أول 12 ألف حرف للتحليل
+            sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
+            analysis = ai_chat(sys_prompt, code_content)
+            
             file_stream = io.BytesIO(r.content)
             file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
-            bot.send_document(msg.chat.id, document=file_stream, caption="✅ اكتمل السحب بنجاح!")
-        else:
-            bot.reply_to(msg, "❌ رابط غير صالح.")
-    except Exception: bot.reply_to(msg, "❌ فشل سحب المستودع.")
+            bot.send_document(msg.chat.id, document=file_stream, caption=f"✅ اكتمل السحب!\n\n💡 **تحليل سريع للمشروع:**\n{analysis[:800]}")
+        else: bot.reply_to(msg, "❌ رابط غير صالح.")
+    except Exception: bot.reply_to(msg, "❌ فشل سحب وتحليل المستودع.")
 
 @bot.message_handler(content_types=['document'])
 def handle_incoming_files(msg):
-    bot.reply_to(msg, "⏳ جاري التحليل...")
+    bot.reply_to(msg, "⏳ جاري قراءة الملف بعمق (Deep Research)...")
     try:
         file_info = bot.get_file(msg.document.file_id)
         downloaded = bot.download_file(file_info.file_path)
@@ -279,7 +255,9 @@ def handle_incoming_files(msg):
             text = " ".join([p.extract_text() for p in pdf.pages])
         else:
             text = downloaded.decode('utf-8')
-        bot.reply_to(msg, ai_chat("أنت محلل بيانات عراقي، اقرأ ولخص هذا الملف.", text[:8000]))
+            
+        sys_prompt = "أنت باحث ذكي. اقرأ هذا المستند بعمق واستخرج: 1. الخلاصة المفيدة. 2. النقاط القابلة للتطبيق العملي (كيف أستفيد منه الآن)."
+        bot.reply_to(msg, ai_chat(sys_prompt, text[:15000]))
     except Exception: bot.reply_to(msg, "⚠️ مشكلة بقراءة الملف.")
 
 @bot.message_handler(content_types=['text', 'voice'])
@@ -289,53 +267,45 @@ def core_message_orchestrator(msg):
     state = USER_STATE.get(uid, "chat")
     bot.send_chat_action(msg.chat.id, "typing")
     
+    text = ""
     if msg.content_type == 'voice':
-        bot.reply_to(msg, "⚠️ تحليل الصوت معطل حالياً.")
-        return
-    text = msg.text.strip()
+        bot.reply_to(msg, "🎙️ جاري الاستماع وتحويل بصمتك إلى نص...")
+        try:
+            file_info = bot.get_file(msg.voice.file_id)
+            downloaded = bot.download_file(file_info.file_path)
+            voice_text = transcribe_audio(downloaded)
+            if not voice_text: raise Exception("Whisper Failed")
+            text = voice_text
+            bot.reply_to(msg, f"📝 **سمعتك تكول:**\n{text}\n\n⏳ جاري تنفيذ الطلب...")
+        except Exception:
+            bot.reply_to(msg, "⚠️ عذراً، فشل تحويل الصوت لنص.")
+            return
+    else:
+        text = msg.text.strip()
 
     try:
-        if state == "blueprint":
-            md = ai_chat("You are an Automation Architect. Create an incredibly detailed, comprehensive, step-by-step technical blueprint for this idea using n8n or Make.com workflow nodes.", text)
-            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Blueprint.txt")
+        if state == "build":
+            # إضافة مهندس المشاريع
+            sys_prompt = "أنت مهندس برمجيات وخبير استراتيجي عراقي. طرح المستخدم فكرة مشروع. أعطه تقريراً عملياً يحتوي على: 1. التقنيات المجانية والأنسب (Tech Stack). 2. خطة تنفيذ من 3 إلى 5 خطوات واضحة. 3. استراتيجية ذكية للربح."
+            bot.reply_to(msg, ai_chat(sys_prompt, text, 0.4))
             USER_STATE[uid] = "chat"
+            
         elif state == "prompt":
             md = ai_chat("You are an expert Prompt Engineer. Convert the user's idea into a professional, advanced English Mega-Prompt optimized for Claude 3.5 Sonnet or GPT-4o.", text)
             bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Prompt.txt")
             USER_STATE[uid] = "chat"
-        elif state == "debate":
-            bot.reply_to(msg, debate_idea(text))
-            USER_STATE[uid] = "chat"
-        elif state == "podcast":
-            ans = ai_chat("أنت مذيع راديو، لخص النص كبودكاست عراقي قصير.", read_web(text) if "http" in text else text)
-            if gTTS:
-                tts = gTTS(text=ans, lang='ar')
-                bio = io.BytesIO()
-                tts.write_to_fp(bio)
-                bio.name = 'podcast.ogg'
-                bio.seek(0)
-                bot.send_voice(msg.chat.id, bio)
-            else: 
-                bot.reply_to(msg, ans)
-            USER_STATE[uid] = "chat"
-        elif state == "compare":
-            urls = re.findall(r'https?://[^\s]+', text)
-            if len(urls) >= 2: bot.reply_to(msg, compare_repos(urls[0], urls[1]))
-            else: bot.reply_to(msg, "⚠️ أرسل رابطين.")
-            USER_STATE[uid] = "chat"
-        elif state == "search_tg":
-            res = tg_dorks(text)
-            bot.reply_to(msg, "🔍 النتائج:\n\n" + "\n".join(res) if res else "لا يوجد نتائج.")
-            USER_STATE[uid] = "chat"
+            
         else:
-            if any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
-                mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ", callback_data=f"save_{uid}"))
-                bot.reply_to(msg, semantic_tool_finder(text), reply_markup=mk)
-            elif "http" in text:
-                bot.reply_to(msg, ai_chat("حلل هذا الرابط تجارياً بلهجة عراقية.", read_web(text)))
+            if "http" in text and not any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
+                sys_prompt = "أنت محلل تقني. اقرأ هذا الرابط واستخرج أهم الأفكار منه وكيف أستفيد منه عملياً بمشاريعي."
+                bot.reply_to(msg, ai_chat(sys_prompt, read_web(text)))
+            elif any(k in text for k in ["أداة", "اريد", "ابحث عن", "شنو افضل"]):
+                sys_prompt = "أنت مستشار تقني عراقي. اقترح أفضل أدوات الذكاء الاصطناعي لحل هذه المشكلة واشرحها باختصار."
+                mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ النتيجة بمكتبتي", callback_data=f"save_{uid}"))
+                bot.reply_to(msg, ai_chat(sys_prompt, text), reply_markup=mk)
             else:
                 _add_mem(uid, "user", text)
-                ans = ai_chat("أنت مستشار ذكي بلهجة عراقية.", "\n".join([m['content'] for m in _get_mem(uid)]))
+                ans = ai_chat("أنت مساعد شخصي تقني ذكي وعملي بلهجة عراقية. تجيب على الأسئلة وتساعد في بناء المشاريع.", "\n".join([m['content'] for m in _get_mem(uid)]))
                 _add_mem(uid, "assistant", ans)
                 bot.reply_to(msg, ans)
     except Exception: bot.reply_to(msg, "⚠️ خطأ داخلي.")
@@ -346,8 +316,9 @@ def save_tool_to_library(call):
     if uid not in USER_LIBRARY: USER_LIBRARY[uid] = []
     tool_title = call.message.text.split("\n")[0][:40]
     USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
-    bot.answer_callback_query(call.id, "✅ تم حفظ الأداة!")
+    bot.answer_callback_query(call.id, "✅ تم الحفظ في مكتبتك!")
 
+# ─────────────────────── إعدادات خادم Webhook ───────────────────────────
 app = Flask(__name__)
 
 @app.route("/")
@@ -357,7 +328,7 @@ def health_check():
 @app.route("/catch/<int:uid>", methods=['POST', 'GET'])
 def incoming_webhook_catcher(uid):
     incoming_data = request.json or request.args
-    try: bot.send_message(uid, f"🪝 بيانات جديدة:\n{incoming_data}")
+    try: bot.send_message(uid, f"🪝 تنبيه من النظام الخارجي:\n{incoming_data}")
     except Exception: pass
     return "Captured", 200
 
@@ -383,8 +354,6 @@ if __name__ == "__main__":
         if RENDER_URL:
             bot.set_webhook(url=f"{RENDER_URL}/{TELEGRAM_TOKEN}")
             log.info(f"✅ Webhook setup complete: {RENDER_URL}/{TELEGRAM_TOKEN}")
-        else:
-            log.error("⚠️ فشل ربط الـ Webhook لأن متغير RENDER_EXTERNAL_URL مفقود.")
     except Exception as e:
         log.error(f"Webhook Error: {e}")
     
