@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Webhook + 100% FREE AI Deals Only)
+Telegram AI OS — The Ultimate Masterpiece (Long Polling + 100% FREE AI Deals Only)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -8,7 +8,6 @@ from datetime import datetime
 import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
-from flask import Flask, request
 from groq import Groq
 
 try: from gtts import gTTS
@@ -24,7 +23,6 @@ log = logging.getLogger("ai-os")
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 
 if not TELEGRAM_TOKEN or not GROQ_API_KEY:
     log.critical("النظام متوقف: المفاتيح الأساسية مفقودة.")
@@ -140,7 +138,6 @@ def daily_channel_publisher():
 def deals_hunter_publisher():
     if not CHAT_ID: return "❌ CHAT_ID مفقود."
     
-    # اختيار أقسام تحتوي على عروض ومشاريع مجانية فعلية، بعيداً عن النقاشات الفلسفية
     subreddits = ["softwaredeals", "AItools", "freebies", "InternetIsBeautiful", "AppHookup"]
     selected_sub = random.choice(subreddits)
     api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=20"
@@ -161,7 +158,6 @@ def deals_hunter_publisher():
             
         if not deals_raw_text.strip(): return "⚠️ لا توجد عروض قابلة للفلترة."
 
-        # البرومبت العسكري: مجاني 100% فقط + ذكاء اصطناعي فقط. لا نقاشات ولا خصومات.
         system_instruction = (
             "أنت صياد صفقات عراقي متشدد جداً. استلمت قائمة من الروابط والمنشورات. "
             "مهمتك الوحيدة: استخراج المشاريع والأدوات التي توفر **(خدمات ذكاء اصطناعي AI) مجانية بالكامل 100% فقط**. "
@@ -175,7 +171,7 @@ def deals_hunter_publisher():
             "⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
         )
         
-        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.0) # Temp 0 لمنع التأليف
+        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.0) 
         
         if filtered_deal_msg.strip() == "NULL": 
             return f"⚠️ تم مسح ({selected_sub}) ولم أجد أدوات (AI) مجانية بالكامل اليوم. سأستمر بالبحث لاحقاً."
@@ -206,7 +202,7 @@ def setup_menu():
 def fast_commands(msg):
     cmd = msg.text.split('@')[0].replace("/", "")
     if cmd == "status":
-        bot.reply_to(msg, f"✅ حالة البوت: شغال (Webhook)\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nالمستمع الصوتي: نشط 🎙️\nمهندس المشاريع: نشط 🏗️")
+        bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (VPS Long Polling)\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nالمستمع الصوتي: نشط 🎙️\nمهندس المشاريع: نشط 🏗️")
     elif cmd == "fetch": bot.reply_to(msg, "📦 أرسل لي رابط أي مستودع GitHub لسحبه.")
     elif cmd == "sendnews":
         bot.reply_to(msg, "⏳ جاري فحص GitHub لاقتناص الأدوات...")
@@ -225,7 +221,7 @@ def cmd_handler(msg):
         bot.reply_to(msg, "🔖 الأدوات المحفوظة:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
         USER_STATE[uid] = "chat"
     elif cmd == "webhook":
-        bot.reply_to(msg, f"🪝 الـ Webhook الخاص بك:\n{RENDER_URL}/catch/{uid}")
+        bot.reply_to(msg, "🪝 ميزة الـ Webhook معطلة حالياً (لأنك تستخدم سيرفر VPS بنظام الاستماع المستمر Long Polling). النظام يعمل بكفاءة بدونها.")
         USER_STATE[uid] = "chat"
     elif cmd == "build":
         bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
@@ -327,31 +323,10 @@ def save_tool_to_library(call):
     USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
     bot.answer_callback_query(call.id, "✅ تم الحفظ في مكتبتك!")
 
-# ─────────────────────── إعدادات خادم Webhook ───────────────────────────
-app = Flask(__name__)
-
-@app.route("/")
-def health_check(): 
-    return "AI OS Webhook is Active!", 200
-
-@app.route("/catch/<int:uid>", methods=['POST', 'GET'])
-def incoming_webhook_catcher(uid):
-    incoming_data = request.json or request.args
-    try: bot.send_message(uid, f"🪝 تنبيه من النظام الخارجي:\n{incoming_data}")
-    except Exception: pass
-    return "Captured", 200
-
-@app.route(f"/{TELEGRAM_TOKEN}", methods=['POST'])
-def telegram_webhook():
-    if request.headers.get('content-type') == 'application/json':
-        json_string = request.get_data().decode('utf-8')
-        update = telebot.types.Update.de_json(json_string)
-        bot.process_new_updates([update])
-        return "OK", 200
-    return "Forbidden", 403
-
+# ─────────────────────── محرك التشغيل الرئيسي ───────────────────────────
 if __name__ == "__main__":
     setup_menu()
+    
     scheduler = BackgroundScheduler()
     scheduler.add_job(daily_channel_publisher, 'interval', hours=24)
     scheduler.add_job(deals_hunter_publisher, 'interval', hours=12)
@@ -360,11 +335,7 @@ if __name__ == "__main__":
     try:
         bot.remove_webhook()
         time.sleep(1)
-        if RENDER_URL:
-            bot.set_webhook(url=f"{RENDER_URL}/{TELEGRAM_TOKEN}")
-            log.info(f"✅ Webhook setup complete: {RENDER_URL}/{TELEGRAM_TOKEN}")
+        log.info("✅ System Online: Long Polling Engine Started...")
+        bot.infinity_polling(timeout=10, long_polling_timeout=5)
     except Exception as e:
-        log.error(f"Webhook Error: {e}")
-    
-    port = int(os.environ.get("PORT", 7860))
-    app.run(host="0.0.0.0", port=port)
+        log.error(f"❌ System Crash: {e}")
