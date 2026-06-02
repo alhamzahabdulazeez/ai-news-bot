@@ -1,6 +1,6 @@
 # filepath: app.py
 """
-Telegram AI OS — The Ultimate Masterpiece (Webhook + AI Deals Explainer + Voice & Build Modules)
+Telegram AI OS — The Ultimate Masterpiece (Webhook + 100% FREE AI Deals Only)
 """
 import logging, os, sys, threading, time, re, io, requests, random
 from urllib.parse import quote
@@ -79,7 +79,6 @@ def ai_chat(system, user, temp=0.3):
 
 def transcribe_audio(file_bytes):
     try:
-        # استخدام محرك Whisper-v3 السريع جداً من Groq
         transcription = groq_client.audio.transcriptions.create(
             file=("voice.ogg", file_bytes),
             model="whisper-large-v3",
@@ -114,6 +113,12 @@ def search_github(query, limit=5):
         return r.json().get("items", [])
     except Exception: return []
 
+def tg_dorks(query):
+    try:
+        r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
+    except Exception: return []
+
 # ─────────────────────────────── الأخبار ورادار العروض ───────────────────────────
 def daily_channel_publisher():
     if not CHAT_ID: return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
@@ -131,22 +136,24 @@ def daily_channel_publisher():
         return f"✅ تم صيد ونشر النشرة اليومية! ({selected_query})"
     except Exception as e: return f"❌ فشل النشر: {str(e)}"
 
+# ─────────────────────────────── محرك صيد العروض المجانية حصراً (100% Free AI) ──────────────────
 def deals_hunter_publisher():
     if not CHAT_ID: return "❌ CHAT_ID مفقود."
     
-    subreddits = ["softwaredeals", "AItools", "ArtificialInteligence", "OpenAI", "ClaudeAI"]
+    # اختيار أقسام تحتوي على عروض ومشاريع مجانية فعلية، بعيداً عن النقاشات الفلسفية
+    subreddits = ["softwaredeals", "AItools", "freebies", "InternetIsBeautiful", "AppHookup"]
     selected_sub = random.choice(subreddits)
-    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=15"
+    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=20"
     
     try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/5.0"}
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/6.0"}
         response = requests.get(api_url, headers=headers, timeout=20)
         
         try: data = response.json()
         except ValueError: return f"⚠️ المصدر أرجع بيانات غير مقروءة مؤقتاً."
             
         posts = data.get("data", [])
-        if not posts: return f"⚠️ لم يتم العثور على عروض في ({selected_sub})."
+        if not posts: return f"⚠️ لم يتم العثور على منشورات في ({selected_sub})."
             
         deals_raw_text = ""
         for post in posts:
@@ -154,23 +161,27 @@ def deals_hunter_publisher():
             
         if not deals_raw_text.strip(): return "⚠️ لا توجد عروض قابلة للفلترة."
 
-        # البرومبت المحدث: صارم لاختيار الـ AI فقط، ويطلب الشرح مع العرض
+        # البرومبت العسكري: مجاني 100% فقط + ذكاء اصطناعي فقط. لا نقاشات ولا خصومات.
         system_instruction = (
-            "أنت خبير تقني وصياد صفقات عراقي صارم جداً. استلمت قائمة من الأخبار والعروض. "
-            "مهمتك الوحيدة هي استخراج العروض الخاصة **بأدوات وخدمات واشتراكات الذكاء الاصطناعي (AI) حصراً فقط**. "
-            "⚠️ تحذير شديد: إياك أن تذكر أي عروض لتطبيقات الموبايل (iOS/Android)، أو الألعاب، أو البرامج العادية. "
-            "إذا لم تجد أي عرض يخص الذكاء الاصطناعي حصراً، يجب أن تجيب بكلمة 'NULL' فقط وبدون أي حرف إضافي. "
-            "إذا وجدت عرض ذكاء اصطناعي، اكتب منشوراً تنبيهياً لقناتك بلهجة عراقية. **المنشور يجب أن يحتوي على: 1. اسم الأداة، 2. شرح مبسط ومختصر جداً عن فائدتها (شنو تسوي وشلون تفيدنا)، 3. الرابط.** "
+            "أنت صياد صفقات عراقي متشدد جداً. استلمت قائمة من الروابط والمنشورات. "
+            "مهمتك الوحيدة: استخراج المشاريع والأدوات التي توفر **(خدمات ذكاء اصطناعي AI) مجانية بالكامل 100% فقط**. "
+            "⚠️ الممنوعات المطلقة (تجاهلها فوراً): "
+            "1. أي تخفيض أو خصم على السعر (نريد المجاني فقط). "
+            "2. النقاشات، الأخبار، المقالات، والأسئلة. "
+            "3. الفيديوهات، الكورسات، أو دورات الماجستير. "
+            "4. أي برنامج لا يعتمد على الذكاء الاصطناعي بشكل أساسي. "
+            "إذا لم تجد أداة أو موقع ذكاء اصطناعي (مجاني 100%)، توقف فوراً وأجب بكلمة 'NULL' فقط. "
+            "أما إذا وجدت عرضاً حقيقياً، اكتب تنبيهاً لقناتك بلهجة عراقية يحتوي على: اسم الأداة، شرح مبسط جداً لفائدتها، والرابط. "
             "⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
         )
         
-        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.1)
+        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.0) # Temp 0 لمنع التأليف
         
         if filtered_deal_msg.strip() == "NULL": 
-            return f"⚠️ تم مسح ({selected_sub}) ولم يتم العثور على عروض (AI) حقيقية."
+            return f"⚠️ تم مسح ({selected_sub}) ولم أجد أدوات (AI) مجانية بالكامل اليوم. سأستمر بالبحث لاحقاً."
             
         bot.send_message(CHAT_ID, filtered_deal_msg[:4090])
-        return f"✅ تم صيد ونشر عرض (AI مع شرح) بنجاح! ({selected_sub})"
+        return f"✅ تم صيد ونشر أداة (AI) مجانية بالكامل! ({selected_sub})"
         
     except Exception as e: return f"❌ خطأ داخلي أثناء صيد العروض: {str(e)}"
 
@@ -181,8 +192,8 @@ def setup_menu():
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر"),
             BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
-            BotCommand("senddeals", "🎁 صيد عروض الذكاء الاصطناعي"),
-            BotCommand("build", "🏗️ مهندس المشاريع وخرائط العمل"),
+            BotCommand("senddeals", "🎁 صيد عروض مجانية 100%"),
+            BotCommand("build", "🏗️ مهندس المشاريع"),
             BotCommand("fetch", "📦 سحب كود مشروع"),
             BotCommand("prompt", "🎯 مهندس الأوامر"), 
             BotCommand("library", "🔖 مكتبتي"),
@@ -201,7 +212,7 @@ def fast_commands(msg):
         bot.reply_to(msg, "⏳ جاري فحص GitHub لاقتناص الأدوات...")
         bot.reply_to(msg, daily_channel_publisher())
     elif cmd == "senddeals":
-        bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة عروض الـ AI وكتابة شرح لها...")
+        bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة الأدوات والاشتراكات المجانية بالكامل 100%...")
         bot.reply_to(msg, deals_hunter_publisher())
 
 @bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat"])
@@ -232,8 +243,7 @@ def handle_github_link(msg):
             r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             r.raise_for_status()
             
-            # قراءة المستودع وتحليله (Deep Research)
-            code_content = r.text[:12000] # نأخذ أول 12 ألف حرف للتحليل
+            code_content = r.text[:12000]
             sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
             analysis = ai_chat(sys_prompt, code_content)
             
@@ -285,7 +295,6 @@ def core_message_orchestrator(msg):
 
     try:
         if state == "build":
-            # إضافة مهندس المشاريع
             sys_prompt = "أنت مهندس برمجيات وخبير استراتيجي عراقي. طرح المستخدم فكرة مشروع. أعطه تقريراً عملياً يحتوي على: 1. التقنيات المجانية والأنسب (Tech Stack). 2. خطة تنفيذ من 3 إلى 5 خطوات واضحة. 3. استراتيجية ذكية للربح."
             bot.reply_to(msg, ai_chat(sys_prompt, text, 0.4))
             USER_STATE[uid] = "chat"
