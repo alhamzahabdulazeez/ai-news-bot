@@ -9,6 +9,7 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
+from downloader import UniversalDownloader  # 👈 استدعاء محرك التحميل الجديد
 
 try: from gtts import gTTS
 except ImportError: gTTS = None
@@ -187,6 +188,7 @@ def setup_menu():
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر"),
+            BotCommand("dl", "📥 تحميل الميديا والملفات"), # 👈 الإضافة الجديدة للقائمة
             BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
             BotCommand("senddeals", "🎁 صيد عروض مجانية 100%"),
             BotCommand("build", "🏗️ مهندس المشاريع"),
@@ -197,6 +199,37 @@ def setup_menu():
             BotCommand("chat", "💬 دردشة عادية")
         ])
     except Exception: pass
+
+@bot.message_handler(commands=["dl"])
+def handle_download_request(msg):
+    url = msg.text.replace("/dl", "").strip()
+    if not url.startswith("http"):
+        bot.reply_to(msg, "⚠️ دز رابط صحيح بعد الأمر. مثال:\n/dl https://youtube.com/...")
+        return
+
+    bot.reply_to(msg, "⏳ جاري التحليل والتحميل، السيرفر ديشتغل...")
+    
+    try:
+        dl_engine = UniversalDownloader()
+        result = dl_engine.download_media(url)
+        
+        if result["type"] == "direct":
+            with open(result["path"], 'rb') as f:
+                bot.send_document(
+                    CHAT_ID, 
+                    f, 
+                    caption=f"✅ تم التحميل المباشر:\n{result['title']}"
+                )
+            os.remove(result["path"]) # تنظيف الذاكرة بعد الرفع
+            bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
+            
+        elif result["type"] == "link":
+            msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
+            bot.send_message(CHAT_ID, msg_text)
+            bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
+
+    except Exception as e:
+        bot.reply_to(msg, f"❌ فشل النظام: {str(e)}")
 
 @bot.message_handler(commands=["status", "fetch", "sendnews", "senddeals"])
 def fast_commands(msg):
