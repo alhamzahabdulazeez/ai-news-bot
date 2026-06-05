@@ -1,4 +1,3 @@
-# filepath: app.py
 """
 Telegram AI OS — The Ultimate Masterpiece (Long Polling + 100% FREE AI Deals Only)
 """
@@ -9,7 +8,7 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
-from downloader import UniversalDownloader  # 👈 استدعاء محرك التحميل الجديد
+from downloader import UniversalDownloader  # استدعاء محرك التحميل الجديد
 
 try: from gtts import gTTS
 except ImportError: gTTS = None
@@ -112,12 +111,6 @@ def search_github(query, limit=5):
         return r.json().get("items", [])
     except Exception: return []
 
-def tg_dorks(query):
-    try:
-        r = requests.get(f"https://www.google.com/search?q=site:t.me+{quote(query)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        return list(set(re.findall(r'href="(https://t\.me/[^"]+)"', r.text)))[:5]
-    except Exception: return []
-
 # ─────────────────────────────── الأخبار ورادار العروض ───────────────────────────
 def daily_channel_publisher():
     if not CHAT_ID: return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
@@ -135,7 +128,6 @@ def daily_channel_publisher():
         return f"✅ تم صيد ونشر النشرة اليومية! ({selected_query})"
     except Exception as e: return f"❌ فشل النشر: {str(e)}"
 
-# ─────────────────────────────── محرك صيد العروض المجانية حصراً (100% Free AI) ──────────────────
 def deals_hunter_publisher():
     if not CHAT_ID: return "❌ CHAT_ID مفقود."
     
@@ -188,7 +180,7 @@ def setup_menu():
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر"),
-            BotCommand("dl", "📥 تحميل الميديا والملفات"), # 👈 الإضافة الجديدة للقائمة
+            BotCommand("dl", "📥 تحميل الميديا والملفات"),
             BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
             BotCommand("senddeals", "🎁 صيد عروض مجانية 100%"),
             BotCommand("build", "🏗️ مهندس المشاريع"),
@@ -220,7 +212,7 @@ def handle_download_request(msg):
                     f, 
                     caption=f"✅ تم التحميل المباشر:\n{result['title']}"
                 )
-            os.remove(result["path"]) # تنظيف الذاكرة بعد الرفع
+            os.remove(result["path"])
             bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
             
         elif result["type"] == "link":
@@ -254,33 +246,15 @@ def cmd_handler(msg):
         bot.reply_to(msg, "🔖 الأدوات المحفوظة:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
         USER_STATE[uid] = "chat"
     elif cmd == "webhook":
-        bot.reply_to(msg, "🪝 ميزة الـ Webhook معطلة حالياً (لأنك تستخدم سيرفر VPS بنظام الاستماع المستمر Long Polling). النظام يعمل بكفاءة بدونها.")
+        bot.reply_to(msg, "🪝 ميزة الـ Webhook معطلة حالياً. النظام يعمل بكفاءة بدونها.")
         USER_STATE[uid] = "chat"
     elif cmd == "build":
         bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
+    elif cmd == "start":
+        bot.reply_to(msg, "🚀 أهلاً بك! النظام يعمل ومستعد لتلقي الأوامر.")
+        USER_STATE[uid] = "chat"
     else:
         bot.reply_to(msg, f"⚙️ تم تفعيل وضع: {cmd.upper()}\nأرسل طلبك الآن.")
-
-@bot.message_handler(func=lambda msg: msg.text and "github.com/" in msg.text and not msg.text.startswith("/"))
-def handle_github_link(msg):
-    bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
-    try:
-        match = re.search(r"github\.com/([\w-]+/[\w.-]+)", msg.text)
-        if match:
-            repo_path = match.group(1)
-            gitingest_url = f"https://gitingest.com/raw/{repo_path}"
-            r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            r.raise_for_status()
-            
-            code_content = r.text[:12000]
-            sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
-            analysis = ai_chat(sys_prompt, code_content)
-            
-            file_stream = io.BytesIO(r.content)
-            file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
-            bot.send_document(msg.chat.id, document=file_stream, caption=f"✅ اكتمل السحب!\n\n💡 **تحليل سريع للمشروع:**\n{analysis[:800]}")
-        else: bot.reply_to(msg, "❌ رابط غير صالح.")
-    except Exception: bot.reply_to(msg, "❌ فشل سحب وتحليل المستودع.")
 
 @bot.message_handler(content_types=['document'])
 def handle_incoming_files(msg):
@@ -304,7 +278,10 @@ def core_message_orchestrator(msg):
     if msg.content_type == 'text' and msg.text.startswith('/'): return
     uid = msg.from_user.id
     state = USER_STATE.get(uid, "chat")
-    bot.send_chat_action(msg.chat.id, "typing")
+    
+    # حماية اضافية لمنع الكراش بسبب التليكرام
+    try: bot.send_chat_action(msg.chat.id, "typing")
+    except Exception: pass
     
     text = ""
     if msg.content_type == 'voice':
@@ -334,13 +311,36 @@ def core_message_orchestrator(msg):
             USER_STATE[uid] = "chat"
             
         else:
-            if "http" in text and not any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
+            # تم دمج دالة الجيتهاب هنا لضمان عدم حدوث تضارب
+            if "github.com/" in text:
+                bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
+                try:
+                    match = re.search(r"github\.com/([\w-]+/[\w.-]+)", text)
+                    if match:
+                        repo_path = match.group(1)
+                        gitingest_url = f"https://gitingest.com/raw/{repo_path}"
+                        r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+                        r.raise_for_status()
+                        
+                        code_content = r.text[:12000]
+                        sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
+                        analysis = ai_chat(sys_prompt, code_content)
+                        
+                        file_stream = io.BytesIO(r.content)
+                        file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
+                        bot.send_document(msg.chat.id, document=file_stream, caption=f"✅ اكتمل السحب!\n\n💡 **تحليل سريع للمشروع:**\n{analysis[:800]}")
+                    else: bot.reply_to(msg, "❌ رابط غير صالح.")
+                except Exception: bot.reply_to(msg, "❌ فشل سحب وتحليل المستودع.")
+            
+            elif "http" in text and not any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
                 sys_prompt = "أنت محلل تقني. اقرأ هذا الرابط واستخرج أهم الأفكار منه وكيف أستفيد منه عملياً بمشاريعي."
                 bot.reply_to(msg, ai_chat(sys_prompt, read_web(text)))
+                
             elif any(k in text for k in ["أداة", "اريد", "ابحث عن", "شنو افضل"]):
                 sys_prompt = "أنت مستشار تقني عراقي. اقترح أفضل أدوات الذكاء الاصطناعي لحل هذه المشكلة واشرحها باختصار."
                 mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ النتيجة بمكتبتي", callback_data=f"save_{uid}"))
                 bot.reply_to(msg, ai_chat(sys_prompt, text), reply_markup=mk)
+                
             else:
                 _add_mem(uid, "user", text)
                 ans = ai_chat("أنت مساعد شخصي تقني ذكي وعملي بلهجة عراقية. تجيب على الأسئلة وتساعد في بناء المشاريع.", "\n".join([m['content'] for m in _get_mem(uid)]))
@@ -372,3 +372,4 @@ if __name__ == "__main__":
         bot.infinity_polling(timeout=10, long_polling_timeout=5)
     except Exception as e:
         log.error(f"❌ System Crash: {e}")
+
