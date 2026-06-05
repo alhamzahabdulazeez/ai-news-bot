@@ -8,7 +8,7 @@ import telebot
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
-from downloader import UniversalDownloader  # استدعاء محرك التحميل الجديد
+from downloader import UniversalDownloader
 
 try: from gtts import gTTS
 except ImportError: gTTS = None
@@ -180,48 +180,17 @@ def setup_menu():
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"), 
             BotCommand("status", "📊 حالة السيرفر"),
-            BotCommand("dl", "📥 تحميل الميديا والملفات"),
+            BotCommand("dl", "📥 وضع التحميل"),
             BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
             BotCommand("senddeals", "🎁 صيد عروض مجانية 100%"),
-            BotCommand("build", "🏗️ مهندس المشاريع"),
+            BotCommand("build", "🏗️ وضع هندسة المشاريع"),
             BotCommand("fetch", "📦 سحب كود مشروع"),
             BotCommand("prompt", "🎯 مهندس الأوامر"), 
             BotCommand("library", "🔖 مكتبتي"),
             BotCommand("webhook", "🪝 رابط Webhook"), 
-            BotCommand("chat", "💬 دردشة عادية")
+            BotCommand("chat", "💬 وضع الدردشة العادية")
         ])
     except Exception: pass
-
-@bot.message_handler(commands=["dl"])
-def handle_download_request(msg):
-    url = msg.text.replace("/dl", "").strip()
-    if not url.startswith("http"):
-        bot.reply_to(msg, "⚠️ دز رابط صحيح بعد الأمر. مثال:\n/dl https://youtube.com/...")
-        return
-
-    bot.reply_to(msg, "⏳ جاري التحليل والتحميل، السيرفر ديشتغل...")
-    
-    try:
-        dl_engine = UniversalDownloader()
-        result = dl_engine.download_media(url)
-        
-        if result["type"] == "direct":
-            with open(result["path"], 'rb') as f:
-                bot.send_document(
-                    CHAT_ID, 
-                    f, 
-                    caption=f"✅ تم التحميل المباشر:\n{result['title']}"
-                )
-            os.remove(result["path"])
-            bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
-            
-        elif result["type"] == "link":
-            msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
-            bot.send_message(CHAT_ID, msg_text)
-            bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
-
-    except Exception as e:
-        bot.reply_to(msg, f"❌ فشل النظام: {str(e)}")
 
 @bot.message_handler(commands=["status", "fetch", "sendnews", "senddeals"])
 def fast_commands(msg):
@@ -236,11 +205,13 @@ def fast_commands(msg):
         bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة الأدوات والاشتراكات المجانية بالكامل 100%...")
         bot.reply_to(msg, deals_hunter_publisher())
 
-@bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat"])
+# 👇 دمجنا أمر التحميل هنا حتى يصير "وضع" تفعله وتطفيه براحتك
+@bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat", "dl"])
 def cmd_handler(msg):
     uid = msg.from_user.id
     cmd = msg.text.split('@')[0].replace("/", "")
     USER_STATE[uid] = cmd
+    
     if cmd == "library":
         saved = USER_LIBRARY.get(uid, [])
         bot.reply_to(msg, "🔖 الأدوات المحفوظة:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
@@ -250,9 +221,13 @@ def cmd_handler(msg):
         USER_STATE[uid] = "chat"
     elif cmd == "build":
         bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
+    elif cmd == "dl":
+        bot.reply_to(msg, "📥 **تم تفعيل وضع التحميل:**\nدزلي هسه أي رابط (يوتيوب، انستا، تيك توك، ملف) وراح اسحبه الك مباشرة.\n(إذا تريد تلغي التحميل، اضغط /chat).")
     elif cmd == "start":
-        bot.reply_to(msg, "🚀 أهلاً بك! النظام يعمل ومستعد لتلقي الأوامر.")
+        bot.reply_to(msg, "🚀 أهلاً بك! النظام يعمل بصورة صحيحة ومستعد لتلقي الأوامر.")
         USER_STATE[uid] = "chat"
+    elif cmd == "chat":
+        bot.reply_to(msg, "💬 **تم تفعيل وضع الدردشة الذكية:**\nتفضل اسألني أي شي أو دزلي بصمة صوت.")
     else:
         bot.reply_to(msg, f"⚙️ تم تفعيل وضع: {cmd.upper()}\nأرسل طلبك الآن.")
 
@@ -275,11 +250,11 @@ def handle_incoming_files(msg):
 
 @bot.message_handler(content_types=['text', 'voice'])
 def core_message_orchestrator(msg):
+    # تجاهل الأوامر التي تبدأ بـ / هنا لضمان عدم حدوث تضارب
     if msg.content_type == 'text' and msg.text.startswith('/'): return
     uid = msg.from_user.id
     state = USER_STATE.get(uid, "chat")
     
-    # حماية اضافية لمنع الكراش بسبب التليكرام
     try: bot.send_chat_action(msg.chat.id, "typing")
     except Exception: pass
     
@@ -300,7 +275,33 @@ def core_message_orchestrator(msg):
         text = msg.text.strip()
 
     try:
-        if state == "build":
+        # 👇 معالجة وضع التحميل
+        if state == "dl":
+            if not text.startswith("http"):
+                bot.reply_to(msg, "⚠️ هذا مو رابط صحيح. دزلي رابط شغال، أو اضغط /chat حتى نلغي التحميل ونرجع نسولف.")
+                return
+                
+            bot.reply_to(msg, "⏳ جاري التحليل والتحميل...")
+            try:
+                dl_engine = UniversalDownloader()
+                result = dl_engine.download_media(text)
+                
+                if result["type"] == "direct":
+                    with open(result["path"], 'rb') as f:
+                        bot.send_document(CHAT_ID, f, caption=f"✅ تم التحميل المباشر:\n{result['title']}")
+                    os.remove(result["path"])
+                    bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
+                elif result["type"] == "link":
+                    msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
+                    bot.send_message(CHAT_ID, msg_text)
+                    bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
+            except Exception as e:
+                bot.reply_to(msg, f"❌ فشل التحميل: {str(e)}")
+            
+            # نرجع البوت لوضع الدردشة تلقائياً بعد ما يكمل التحميل حتى ما يضل معلق
+            USER_STATE[uid] = "chat"
+
+        elif state == "build":
             sys_prompt = "أنت مهندس برمجيات وخبير استراتيجي عراقي. طرح المستخدم فكرة مشروع. أعطه تقريراً عملياً يحتوي على: 1. التقنيات المجانية والأنسب (Tech Stack). 2. خطة تنفيذ من 3 إلى 5 خطوات واضحة. 3. استراتيجية ذكية للربح."
             bot.reply_to(msg, ai_chat(sys_prompt, text, 0.4))
             USER_STATE[uid] = "chat"
@@ -311,7 +312,6 @@ def core_message_orchestrator(msg):
             USER_STATE[uid] = "chat"
             
         else:
-            # تم دمج دالة الجيتهاب هنا لضمان عدم حدوث تضارب
             if "github.com/" in text:
                 bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
                 try:
@@ -372,4 +372,3 @@ if __name__ == "__main__":
         bot.infinity_polling(timeout=10, long_polling_timeout=5)
     except Exception as e:
         log.error(f"❌ System Crash: {e}")
-
