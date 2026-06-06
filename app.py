@@ -1,7 +1,9 @@
 """
-Telegram AI OS — The Ultimate Masterpiece (Long Polling + 100% FREE AI Deals Only)
+Telegram AI OS — The Ultimate Masterpiece (Long Polling + 100% FREE AI Deals Only + YouTube Anti-Ban)
 """
-import logging, os, sys, threading, time, re, io, requests, random
+import logging, os, sys, threading, time, re, io, requests, random, tempfile
+from pathlib import Path
+from typing import Optional
 from urllib.parse import quote
 from datetime import datetime
 import telebot
@@ -9,6 +11,10 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
 from downloader import UniversalDownloader
+
+# Import yt-dlp for the anti-ban system
+try: import yt_dlp
+except ImportError: yt_dlp = None
 
 try: from gtts import gTTS
 except ImportError: gTTS = None
@@ -87,6 +93,135 @@ def transcribe_audio(file_bytes):
     except Exception as e:
         log.error(f"Whisper Error: {e}")
         return None
+
+# ─────────────────────────────── نظام سحب اليوتيوب المضاد للحظر (DeepSeek Anti-Ban) ──────────────────
+def _extract_video_id(url: str) -> str:
+    patterns = [
+        r'(?:youtube\.com/watch\?v=)([^&\n?#]+)',
+        r'(?:youtu\.be/)([^?\n]+)',
+        r'(?:youtube\.com/embed/)([^?\n]+)',
+        r'(?:youtube\.com/shorts/)([^?\n]+)',
+    ]
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m: return m.group(1)
+    if re.fullmatch(r'[A-Za-z0-9_-]{11}', url): return url
+    raise ValueError(f"Cannot extract video ID from: {url}")
+
+INVIDIOUS_INSTANCES = [
+    "https://invidious.fdn.fr", "https://invidious.snopyta.org", "https://yewtu.be",
+    "https://vid.puffyan.us", "https://inv.riverside.rocks", "https://invidious.namazso.eu",
+    "https://yt.artemislena.eu", "https://invidious.flokinet.to",
+]
+
+def _find_working_invidious() -> Optional[str]:
+    random.shuffle(INVIDIOUS_INSTANCES)
+    for inst in INVIDIOUS_INSTANCES[:5]:
+        try:
+            r = requests.get(f"{inst}/api/v1/videos/jNQXAC9IVRw", timeout=3, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200: return inst
+        except Exception: continue
+    return None
+
+def _download_invidious(video_id: str, out_dir: Path) -> Optional[str]:
+    inst = _find_working_invidious()
+    if not inst: return None
+    try:
+        info = requests.get(f"{inst}/api/v1/videos/{video_id}", timeout=10, headers={"User-Agent": "Mozilla/5.0"}).json()
+    except Exception as e:
+        log.warning(f"Invidious info fetch failed: {e}")
+        return None
+
+    adaptive = info.get("adaptiveFormats", []) + info.get("formatStreams", [])
+    audio_fmts = [f for f in adaptive if f.get("type", "").startswith("audio/") or
+                  "audio" in f.get("typeQualifier", "") or (f.get("container") in ("webm", "m4a", "opus"))]
+    if not audio_fmts: return None
+    best = max(audio_fmts, key=lambda f: f.get("bitrate", "0").replace("k", ""))
+    stream_url = best.get("url")
+    if not stream_url: return None
+
+    title = re.sub(r'[<>:"/\\|?*]', '_', info.get("title", "audio"))
+    ext = "m4a" if "m4a" in best.get("type", "") else "opus"
+    filename = out_dir / f"{video_id}_{title}.{ext}"
+
+    with requests.get(stream_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as r:
+        r.raise_for_status()
+        with open(filename, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192): f.write(chunk)
+
+    if ext in ("opus", "webm"):
+        m4a_file = out_dir / f"{video_id}_{title}.m4a"
+        os.system(f'ffmpeg -y -i "{filename}" -vn -c:a aac -b:a 128k "{m4a_file}" >/dev/null 2>&1')
+        if m4a_file.exists() and m4a_file.stat().st_size > 0:
+            os.remove(filename)
+            filename = m4a_file
+    return str(filename)
+
+COBALT_API = "https://api.cobalt.tools"
+def _download_cobalt(url: str, out_dir: Path) -> Optional[str]:
+    try:
+        headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+        payload = {"url": url, "audioOnly": True, "aFormat": "m4a", "filenameStyle": "basic"}
+        resp = requests.post(COBALT_API, json=payload, headers=headers, timeout=15)
+        if resp.status_code != 200: return None
+        data = resp.json()
+        if data.get("status") != "success": return None
+        stream_url = data.get("url")
+        if not stream_url: return None
+
+        title = data.get("filename", "audio").rsplit(".", 1)[0]
+        safe_title = re.sub(r'[<>:"/\\|?*]', '_', title)
+        out_path = out_dir / f"{safe_title}.m4a"
+        with requests.get(stream_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192): f.write(chunk)
+        return str(out_path)
+    except Exception as e:
+        log.warning(f"Cobalt download failed: {e}")
+        return None
+
+def _ytdlp_po_token_download(url: str, out_dir: Path) -> Optional[str]:
+    po_token = os.environ.get("YT_PO_TOKEN")
+    if not po_token:
+        log.error("YT_PO_TOKEN not set – cannot use yt-dlp fallback.")
+        return None
+
+    ydl_opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "extractor_args": {"youtube": {"po_token": ["web.gvsx+" + po_token], "player_client": ["web", "ios"]}},
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            filepath = ydl.prepare_filename(info)
+            candidates = list(out_dir.glob(f"{info['id']}*.m4a"))
+            if candidates: return str(candidates[0])
+    except Exception as e:
+        log.error(f"yt-dlp fallback failed: {e}")
+    return None
+
+def download_youtube_audio(url: str, output_path: str = "/app/data") -> str:
+    out_dir = Path(output_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        vid_id = _extract_video_id(url)
+        file_path = _download_invidious(vid_id, out_dir)
+        if file_path: return file_path
+    except Exception as e: pass
+
+    file_path = _download_cobalt(url, out_dir)
+    if file_path: return file_path
+
+    file_path = _ytdlp_po_token_download(url, out_dir)
+    if file_path: return file_path
+
+    raise RuntimeError(f"All download strategies failed for: {url}")
 
 # ─────────────────────────────── دوال القراءة والبحث ─────────────────────────────
 def read_web(url):
@@ -205,7 +340,6 @@ def fast_commands(msg):
         bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة الأدوات والاشتراكات المجانية بالكامل 100%...")
         bot.reply_to(msg, deals_hunter_publisher())
 
-# 👇 دمجنا أمر التحميل هنا حتى يصير "وضع" تفعله وتطفيه براحتك
 @bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat", "dl"])
 def cmd_handler(msg):
     uid = msg.from_user.id
@@ -222,7 +356,7 @@ def cmd_handler(msg):
     elif cmd == "build":
         bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
     elif cmd == "dl":
-        bot.reply_to(msg, "📥 **تم تفعيل وضع التحميل:**\nدزلي هسه أي رابط (يوتيوب، انستا، تيك توك، ملف) وراح اسحبه الك مباشرة.\n(إذا تريد تلغي التحميل، اضغط /chat).")
+        bot.reply_to(msg, "📥 **تم تفعيل وضع التحميل:**\nدزلي هسه أي رابط (يوتيوب، انستا، الخ..) وراح اسحبه الك مباشرة.\n(إذا تريد تلغي التحميل، اضغط /chat).")
     elif cmd == "start":
         bot.reply_to(msg, "🚀 أهلاً بك! النظام يعمل بصورة صحيحة ومستعد لتلقي الأوامر.")
         USER_STATE[uid] = "chat"
@@ -250,7 +384,6 @@ def handle_incoming_files(msg):
 
 @bot.message_handler(content_types=['text', 'voice'])
 def core_message_orchestrator(msg):
-    # تجاهل الأوامر التي تبدأ بـ / هنا لضمان عدم حدوث تضارب
     if msg.content_type == 'text' and msg.text.startswith('/'): return
     uid = msg.from_user.id
     state = USER_STATE.get(uid, "chat")
@@ -275,100 +408,34 @@ def core_message_orchestrator(msg):
         text = msg.text.strip()
 
     try:
-        # 👇 معالجة وضع التحميل
         if state == "dl":
             if not text.startswith("http"):
                 bot.reply_to(msg, "⚠️ هذا مو رابط صحيح. دزلي رابط شغال، أو اضغط /chat حتى نلغي التحميل ونرجع نسولف.")
                 return
                 
-            bot.reply_to(msg, "⏳ جاري التحليل والتحميل...")
+            bot.reply_to(msg, "⏳ جاري التحليل والتحميل بوضع (تخطي الحظر)...")
             try:
-                dl_engine = UniversalDownloader()
-                result = dl_engine.download_media(text)
-                
-                if result["type"] == "direct":
-                    with open(result["path"], 'rb') as f:
-                        bot.send_document(CHAT_ID, f, caption=f"✅ تم التحميل المباشر:\n{result['title']}")
-                    os.remove(result["path"])
+                # التحقق إذا كان الرابط يوتيوب
+                if any(x in text for x in ["youtube.com", "youtu.be"]):
+                    audio_path = download_youtube_audio(text)
+                    with open(audio_path, 'rb') as f:
+                        bot.send_audio(CHAT_ID, f, caption="✅ تم تحميل الصوت بتخطي الحظر.")
+                    os.remove(audio_path)
                     bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
-                elif result["type"] == "link":
-                    msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
-                    bot.send_message(CHAT_ID, msg_text)
-                    bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
+                else:
+                    # الروابط الأخرى (غير اليوتيوب) تشتغل عبر UniversalDownloader
+                    dl_engine = UniversalDownloader()
+                    result = dl_engine.download_media(text)
+                    
+                    if result["type"] == "direct":
+                        with open(result["path"], 'rb') as f:
+                            bot.send_document(CHAT_ID, f, caption=f"✅ تم التحميل المباشر:\n{result['title']}")
+                        os.remove(result["path"])
+                        bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
+                    elif result["type"] == "link":
+                        msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
+                        bot.send_message(CHAT_ID, msg_text)
+                        bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
             except Exception as e:
                 bot.reply_to(msg, f"❌ فشل التحميل: {str(e)}")
-            
-            # نرجع البوت لوضع الدردشة تلقائياً بعد ما يكمل التحميل حتى ما يضل معلق
-            USER_STATE[uid] = "chat"
-
-        elif state == "build":
-            sys_prompt = "أنت مهندس برمجيات وخبير استراتيجي عراقي. طرح المستخدم فكرة مشروع. أعطه تقريراً عملياً يحتوي على: 1. التقنيات المجانية والأنسب (Tech Stack). 2. خطة تنفيذ من 3 إلى 5 خطوات واضحة. 3. استراتيجية ذكية للربح."
-            bot.reply_to(msg, ai_chat(sys_prompt, text, 0.4))
-            USER_STATE[uid] = "chat"
-            
-        elif state == "prompt":
-            md = ai_chat("You are an expert Prompt Engineer. Convert the user's idea into a professional, advanced English Mega-Prompt optimized for Claude 3.5 Sonnet or GPT-4o.", text)
-            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Prompt.txt")
-            USER_STATE[uid] = "chat"
-            
-        else:
-            if "github.com/" in text:
-                bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
-                try:
-                    match = re.search(r"github\.com/([\w-]+/[\w.-]+)", text)
-                    if match:
-                        repo_path = match.group(1)
-                        gitingest_url = f"https://gitingest.com/raw/{repo_path}"
-                        r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-                        r.raise_for_status()
-                        
-                        code_content = r.text[:12000]
-                        sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
-                        analysis = ai_chat(sys_prompt, code_content)
-                        
-                        file_stream = io.BytesIO(r.content)
-                        file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
-                        bot.send_document(msg.chat.id, document=file_stream, caption=f"✅ اكتمل السحب!\n\n💡 **تحليل سريع للمشروع:**\n{analysis[:800]}")
-                    else: bot.reply_to(msg, "❌ رابط غير صالح.")
-                except Exception: bot.reply_to(msg, "❌ فشل سحب وتحليل المستودع.")
-            
-            elif "http" in text and not any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
-                sys_prompt = "أنت محلل تقني. اقرأ هذا الرابط واستخرج أهم الأفكار منه وكيف أستفيد منه عملياً بمشاريعي."
-                bot.reply_to(msg, ai_chat(sys_prompt, read_web(text)))
-                
-            elif any(k in text for k in ["أداة", "اريد", "ابحث عن", "شنو افضل"]):
-                sys_prompt = "أنت مستشار تقني عراقي. اقترح أفضل أدوات الذكاء الاصطناعي لحل هذه المشكلة واشرحها باختصار."
-                mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ النتيجة بمكتبتي", callback_data=f"save_{uid}"))
-                bot.reply_to(msg, ai_chat(sys_prompt, text), reply_markup=mk)
-                
-            else:
-                _add_mem(uid, "user", text)
-                ans = ai_chat("أنت مساعد شخصي تقني ذكي وعملي بلهجة عراقية. تجيب على الأسئلة وتساعد في بناء المشاريع.", "\n".join([m['content'] for m in _get_mem(uid)]))
-                _add_mem(uid, "assistant", ans)
-                bot.reply_to(msg, ans)
-    except Exception: bot.reply_to(msg, "⚠️ خطأ داخلي.")
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("save_"))
-def save_tool_to_library(call):
-    uid = int(call.data.split("_")[1])
-    if uid not in USER_LIBRARY: USER_LIBRARY[uid] = []
-    tool_title = call.message.text.split("\n")[0][:40]
-    USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
-    bot.answer_callback_query(call.id, "✅ تم الحفظ في مكتبتك!")
-
-# ─────────────────────── محرك التشغيل الرئيسي ───────────────────────────
-if __name__ == "__main__":
-    setup_menu()
-    
-    scheduler = BackgroundScheduler()
-    scheduler.add_job(daily_channel_publisher, 'interval', hours=24)
-    scheduler.add_job(deals_hunter_publisher, 'interval', hours=12)
-    scheduler.start()
-    
-    try:
-        bot.remove_webhook()
-        time.sleep(1)
-        log.info("✅ System Online: Long Polling Engine Started...")
-        bot.infinity_polling(timeout=10, long_polling_timeout=5)
-    except Exception as e:
-        log.error(f"❌ System Crash: {e}")
+   
