@@ -438,4 +438,77 @@ def core_message_orchestrator(msg):
                         bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
             except Exception as e:
                 bot.reply_to(msg, f"❌ فشل التحميل: {str(e)}")
-   
+            
+            USER_STATE[uid] = "chat"
+
+        elif state == "build":
+            sys_prompt = "أنت مهندس برمجيات وخبير استراتيجي عراقي. طرح المستخدم فكرة مشروع. أعطه تقريراً عملياً يحتوي على: 1. التقنيات المجانية والأنسب (Tech Stack). 2. خطة تنفيذ من 3 إلى 5 خطوات واضحة. 3. استراتيجية ذكية للربح."
+            bot.reply_to(msg, ai_chat(sys_prompt, text, 0.4))
+            USER_STATE[uid] = "chat"
+            
+        elif state == "prompt":
+            md = ai_chat("You are an expert Prompt Engineer. Convert the user's idea into a professional, advanced English Mega-Prompt optimized for Claude 3.5 Sonnet or GPT-4o.", text)
+            bot.send_document(msg.chat.id, io.BytesIO(md.encode('utf-8')), visible_file_name="Prompt.txt")
+            USER_STATE[uid] = "chat"
+            
+        else:
+            if "github.com/" in text:
+                bot.reply_to(msg, "⏳ جاري سحب الأكواد وتحليلها كخبير...")
+                try:
+                    match = re.search(r"github\.com/([\w-]+/[\w.-]+)", text)
+                    if match:
+                        repo_path = match.group(1)
+                        gitingest_url = f"https://gitingest.com/raw/{repo_path}"
+                        r = requests.get(gitingest_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+                        r.raise_for_status()
+                        
+                        code_content = r.text[:12000]
+                        sys_prompt = "أنت مبرمج خبير. لخص هذا المستودع، اشرح فائدته، وكيف يمكنني استخدامه عملياً في مشاريعي خطوة بخطوة."
+                        analysis = ai_chat(sys_prompt, code_content)
+                        
+                        file_stream = io.BytesIO(r.content)
+                        file_stream.name = f"{repo_path.replace('/', '_')}_source.txt"
+                        bot.send_document(msg.chat.id, document=file_stream, caption=f"✅ اكتمل السحب!\n\n💡 **تحليل سريع للمشروع:**\n{analysis[:800]}")
+                    else: bot.reply_to(msg, "❌ رابط غير صالح.")
+                except Exception: bot.reply_to(msg, "❌ فشل سحب وتحليل المستودع.")
+            
+            elif "http" in text and not any(k in text for k in ["أداة", "اريد", "ابحث عن"]):
+                sys_prompt = "أنت محلل تقني. اقرأ هذا الرابط واستخرج أهم الأفكار منه وكيف أستفيد منه عملياً بمشاريعي."
+                bot.reply_to(msg, ai_chat(sys_prompt, read_web(text)))
+                
+            elif any(k in text for k in ["أداة", "اريد", "ابحث عن", "شنو افضل"]):
+                sys_prompt = "أنت مستشار تقني عراقي. اقترح أفضل أدوات الذكاء الاصطناعي لحل هذه المشكلة واشرحها باختصار."
+                mk = InlineKeyboardMarkup().add(InlineKeyboardButton("🔖 حفظ النتيجة بمكتبتي", callback_data=f"save_{uid}"))
+                bot.reply_to(msg, ai_chat(sys_prompt, text), reply_markup=mk)
+                
+            else:
+                _add_mem(uid, "user", text)
+                ans = ai_chat("أنت مساعد شخصي تقني ذكي وعملي بلهجة عراقية. تجيب على الأسئلة وتساعد في بناء المشاريع.", "\n".join([m['content'] for m in _get_mem(uid)]))
+                _add_mem(uid, "assistant", ans)
+                bot.reply_to(msg, ans)
+    except Exception: bot.reply_to(msg, "⚠️ خطأ داخلي.")
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("save_"))
+def save_tool_to_library(call):
+    uid = int(call.data.split("_")[1])
+    if uid not in USER_LIBRARY: USER_LIBRARY[uid] = []
+    tool_title = call.message.text.split("\n")[0][:40]
+    USER_LIBRARY[uid].append(f"- {tool_title} ({datetime.now().strftime('%Y-%m-%d')})")
+    bot.answer_callback_query(call.id, "✅ تم الحفظ في مكتبتك!")
+
+# ─────────────────────── محرك التشغيل الرئيسي ───────────────────────────
+if __name__ == "__main__":
+    setup_menu()
+    
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(daily_channel_publisher, 'interval', hours=24)
+    scheduler.add_job(deals_hunter_publisher, 'interval', hours=12)
+    scheduler.start()
+    
+    try:
+        bot.remove_webhook()
+        time.sleep(1)
+        log.info("✅ System Online: Long Polling Engine Started...")
+        bot.infinity_polling(timeout=10, long_polling_timeout=5)
+    except Exception as e:
+        log.error(f"❌ System Crash: {e}")
