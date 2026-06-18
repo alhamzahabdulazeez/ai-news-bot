@@ -1,4 +1,4 @@
-# // app.py (Part 1/6)
+// app.py (Part 1/6)
 """
 Telegram AI OS — Refactored monolith.
 
@@ -32,7 +32,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import feedparser
 import requests
@@ -107,6 +107,20 @@ RSS_FEEDS = [
 # Rotating subreddits for the free-AI-deals hunter.
 DEAL_SUBREDDITS = ["MachineLearning", "artificial", "aitools", "softwaredeals", "freebies"]
 
+# Hyper-specific niches for the /breaking bulletin.
+BREAKING_KEYWORDS = [
+    "autonomous ai coding agent", "ai coding agent", "autonomous coding agent",
+    "fully autonomous agent", "autonomous agent", "ai agent", "ai agents",
+    "agentic", "llm agent", "llms", "llm",
+]
+# Subreddits richest in these topics.
+BREAKING_SUBREDDITS = ["LocalLLaMA", "MachineLearning", "AI_Agents", "singularity", "artificial"]
+# GitHub queries used by the breaking fetcher.
+BREAKING_GH_QUERIES = [
+    "autonomous ai coding agent", "autonomous ai agent",
+    "llm agent framework", "ai agents",
+]
+
 ARXIV_API = "http://export.arxiv.org/api/query"
 ARXIV_QUERY = "cat:cs.AI+OR+cat:cs.CL+OR+cat:cs.LG"
 
@@ -131,7 +145,8 @@ USER_LIBRARY: dict[int, list[str]] = {}
 DB: "Database"
 LLM: "LLMOrchestrator"
 BOT: telebot.TeleBot
-# // app.py (Part 2/6)
+// app.py (Part 2/6)
+
 # ════════════════════════════════════════════════════════════════════════
 # 2. DATABASE LAYER  (thread-safe SQLite)
 # ════════════════════════════════════════════════════════════════════════
@@ -253,7 +268,8 @@ class Database:
                 (model_id, self._now()),
             )
             self._conn.commit()
-# // app.py (Part 3/6)
+// app.py (Part 3/6)
+
 # ════════════════════════════════════════════════════════════════════════
 # 3. LLM ORCHESTRATOR  (Groq + multi-model failover)
 # ════════════════════════════════════════════════════════════════════════
@@ -340,6 +356,54 @@ def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
 
 
+def normalize_url(url: str) -> str:
+    """Strip query string + fragment so tracking params (utm_*, ?id=, etc.)
+    don't defeat deduplication. Lower-cases scheme/host, trims trailing slash."""
+    if not url:
+        return ""
+    try:
+        p = urlsplit(url.strip())
+        scheme = (p.scheme or "https").lower()
+        netloc = p.netloc.lower()
+        path = p.path.rstrip("/")
+        return urlunsplit((scheme, netloc, path, "", ""))
+    except Exception:
+        return url.strip().lower()
+
+
+def normalize_title(title: str) -> str:
+    """Collapse whitespace, drop punctuation, lower-case. Titles stay static
+    even when URLs carry rotating query params, so this is the primary dedup
+    signal for articles."""
+    if not title:
+        return ""
+    t = re.sub(r"[^\w\s]", " ", title.lower(), flags=re.UNICODE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def dedup_key(title: str, url: str) -> str:
+    """Stable dedup key: normalized title when present, else normalized URL."""
+    return normalize_title(title) or normalize_url(url)
+
+
+# Word-boundary matcher for the /breaking niche keywords (longest-first so
+# multi-word phrases win over their substrings).
+_BREAKING_RE = re.compile(
+    r"(?<!\w)("
+    + "|".join(re.escape(k) for k in sorted(BREAKING_KEYWORDS, key=len, reverse=True))
+    + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def matches_breaking(*texts: str) -> bool:
+    """True if any breaking keyword appears in the given texts (punctuation
+    insensitive: 'AI-coding agent' matches 'ai coding agent')."""
+    blob = re.sub(r"[^\w\s]", " ", " ".join(t for t in texts if t).lower())
+    blob = re.sub(r"\s+", " ", blob)
+    return bool(_BREAKING_RE.search(blob))
+
+
 def fetch_rss_articles(max_per_feed: int = 6) -> list[dict]:
     """Aggregate recent entries across all configured AI feeds."""
     articles: list[dict] = []
@@ -418,7 +482,8 @@ def fetch_github_readme(full_name: str, limit_chars: int = 1500) -> str:
     except Exception:
         log.debug("README fetch failed for %s", full_name)
     return ""
-# // app.py (Part 4/6)
+
+
 def fetch_reddit_posts(subreddit: str, limit: int = 25, max_retries: int = 4) -> list[dict]:
     """Query the official Reddit JSON endpoint with UA rotation + backoff.
 
@@ -451,6 +516,38 @@ def fetch_reddit_posts(subreddit: str, limit: int = 25, max_retries: int = 4) ->
             time.sleep(delay)
             delay *= 2
     log.error("Reddit fetch for r/%s exhausted retries", subreddit)
+    return []
+// app.py (Part 4/6)
+
+def search_reddit(query: str, limit: int = 15, max_retries: int = 3) -> list[dict]:
+    """Query Reddit's search JSON endpoint (last week), with UA rotation and
+    exponential backoff. Returns validated t3 posts; empty list on failure."""
+    url = (
+        f"https://www.reddit.com/search.json?q={quote(query)}"
+        f"&sort=new&limit={limit}&t=week"
+    )
+    delay = 2.0
+    for attempt in range(1, max_retries + 1):
+        headers = {"User-Agent": random.choice(USER_AGENTS), "Accept": "application/json"}
+        try:
+            resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            if resp.status_code in (429, 500, 502, 503):
+                log.warning("Reddit search '%s' -> %d (attempt %d), backing off %.0fs",
+                            query, resp.status_code, attempt, delay)
+                time.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            children = resp.json().get("data", {}).get("children", [])
+            return [
+                c["data"] for c in children
+                if isinstance(c, dict) and c.get("kind") == "t3"
+                and isinstance(c.get("data"), dict) and c["data"].get("title")
+            ]
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("Reddit search '%s' attempt %d failed: %s", query, attempt, exc)
+            time.sleep(delay)
+            delay *= 2
     return []
 
 
@@ -506,6 +603,73 @@ def fetch_trending_models(limit: int = 20) -> list[dict]:
         return []
 
 
+def search_github_breaking(limit_per_query: int = 8) -> list[dict]:
+    """Search GitHub for repos matching the breaking niches (recently updated)."""
+    out: list[dict] = []
+    seen: set[int] = set()
+    for q in BREAKING_GH_QUERIES:
+        url = (
+            f"https://api.github.com/search/repositories?q={quote(q)}"
+            f"&sort=updated&order=desc&per_page={min(limit_per_query, 50)}"
+        )
+        try:
+            resp = requests.get(url, headers=_github_headers(), timeout=HTTP_TIMEOUT)
+            if resp.status_code != 200:
+                continue
+            for it in resp.json().get("items", []):
+                if it["id"] in seen:
+                    continue
+                seen.add(it["id"])
+                out.append({
+                    "id": it["id"],
+                    "full_name": it["full_name"],
+                    "description": it.get("description") or "No description",
+                    "url": it["html_url"],
+                    "stars": it.get("stargazers_count", 0),
+                    "language": it.get("language") or "Unknown",
+                })
+        except Exception:
+            log.warning("GitHub breaking query failed: %s", q)
+    return out
+
+
+def fetch_breaking_items() -> list[dict]:
+    """Aggregate niche-matching items from RSS, GitHub, and Reddit into a
+    unified list of {title, url, summary, source} dicts."""
+    items: list[dict] = []
+
+    # RSS articles filtered to the niche keywords.
+    for a in fetch_rss_articles():
+        if matches_breaking(a["title"], a["summary"]):
+            items.append({
+                "title": a["title"], "url": a["link"],
+                "summary": a["summary"], "source": f"RSS · {a['source']}",
+            })
+
+    # GitHub niche search (already topical; no extra keyword filter needed).
+    for r in search_github_breaking():
+        items.append({
+            "title": r["full_name"], "url": r["url"],
+            "summary": f"{r['description']} | ⭐ {r['stars']} | {r['language']}",
+            "source": "GitHub",
+        })
+
+    # Reddit niche search across the configured subreddits and free-text queries.
+    reddit_queries = ["autonomous AI agents", "AI coding agent", "LLM agents"]
+    for q in reddit_queries:
+        for p in search_reddit(q, limit=10):
+            title = p.get("title", "")
+            if matches_breaking(title, p.get("selftext", "")):
+                permalink = p.get("permalink", "")
+                url = p.get("url") or (f"https://www.reddit.com{permalink}" if permalink else "")
+                items.append({
+                    "title": title, "url": url,
+                    "summary": (p.get("selftext", "") or "")[:300],
+                    "source": f"Reddit · r/{p.get('subreddit', '')}",
+                })
+    return items
+// app.py (Part 5/6)
+
 # ════════════════════════════════════════════════════════════════════════
 # 5. LOCALIZATION PROMPTS  (Iraqi Arabic)
 # ════════════════════════════════════════════════════════════════════════
@@ -549,6 +713,13 @@ MODELS_PROMPT = (
     "(الاسم وشنو يميزه إذا تعرف) ورابطه على https://huggingface.co/. " + _IRAQI_STYLE
 )
 
+BREAKING_PROMPT = (
+    "أنت محرر أخبار ذكاء اصطناعي عراقي متخصص فقط بمجالات: Autonomous AI Coding Agents, "
+    "Fully Autonomous Agents, AI Agents, و LLMs. استلمت آخر التطورات بهالنيتشات. اكتب "
+    "'نشرة عاجلة' حماسية ومركزة جداً، كل خبر بجملتين أو ثلاث مع ذكر المصدر والرابط. "
+    "ركّز فقط على الأشياء المهمة فعلاً بهالمجالات وتجاهل أي شي خارجها. " + _IRAQI_STYLE
+)
+
 
 # ════════════════════════════════════════════════════════════════════════
 # 6. PUBLISHERS / JOBS
@@ -571,7 +742,16 @@ def publish_news(limit: int = 8) -> str:
     if not CHAT_ID:
         return "❌ CHAT_ID مفقود."
     articles = fetch_rss_articles()
-    fresh = [a for a in articles if a["link"] and DB.news_is_new(a["link"])]
+    fresh, seen_keys = [], set()
+    for a in articles:
+        if not (a.get("title") or a.get("link")):
+            continue
+        key = dedup_key(a["title"], a["link"])
+        if key in seen_keys or not DB.news_is_new(key):
+            continue
+        seen_keys.add(key)
+        a["_key"] = key
+        fresh.append(a)
     if not fresh:
         return "📭 ما كو أخبار AI جديدة اليوم."
     batch = fresh[:limit]
@@ -585,7 +765,7 @@ def publish_news(limit: int = 8) -> str:
     _send_long(CHAT_ID, "📰 نشرة أخبار الذكاء الاصطناعي\n\n" + bulletin)
 
     for a in batch:
-        DB.news_mark(a["link"], a["link"], a["title"])
+        DB.news_mark(a["_key"], normalize_url(a["link"]), a["title"])
     return f"✅ تم نشر {len(batch)} خبر جديد."
 
 
@@ -612,7 +792,8 @@ def publish_github_tools(limit: int = 5) -> str:
     for r in fresh:
         DB.repo_mark(r["id"], r["full_name"])
     return f"✅ تم نشر {len(fresh)} أداة جديدة."
-# // app.py (Part 5/6)
+
+
 def publish_deals() -> str:
     """Scan subreddits via official JSON, filter free AI tools, broadcast."""
     if not CHAT_ID:
@@ -676,6 +857,44 @@ def publish_trending_models(top_n: int = 5) -> str:
         DB.model_mark(m["id"])
     return f"✅ تم نشر {len(fresh)} نموذج جديد."
 
+
+def publish_breaking(limit: int = 10) -> str:
+    """On-demand hyper-focused breaking bulletin for the AI-agent / LLM niches.
+
+    Shares the `published_news_hashes` dedup table with the daily news job, so
+    /breaking never re-broadcasts an item the daily bulletin already sent (and
+    vice versa). To make /breaking always re-pull regardless of history, remove
+    the `DB.news_is_new(key)` check below.
+    """
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    raw = fetch_breaking_items()
+    fresh, seen = [], set()
+    for it in raw:
+        if not (it.get("title") or it.get("url")):
+            continue
+        key = dedup_key(it["title"], it["url"])
+        if key in seen or not DB.news_is_new(key):
+            continue
+        seen.add(key)
+        it["_key"] = key
+        fresh.append(it)
+    if not fresh:
+        return "📭 ما كو تطورات عاجلة جديدة بمجالات الـ AI Agents / LLMs هسه."
+    batch = fresh[:limit]
+
+    block = "\n\n".join(
+        f"العنوان: {it['title']}\nالمصدر: {it['source']}\n"
+        f"التفاصيل: {it['summary']}\nالرابط: {it['url']}"
+        for it in batch
+    )
+    bulletin = LLM.chat(BREAKING_PROMPT, block, temperature=0.5)
+    _send_long(CHAT_ID, "🚨 عاجل: أخبار الـ AI Agents والـ LLMs\n\n" + bulletin)
+
+    for it in batch:
+        DB.news_mark(it["_key"], normalize_url(it["url"]), it["title"])
+    return f"✅ تم نشر {len(batch)} خبر عاجل."
+// app.py (Part 6/6)
 
 # ════════════════════════════════════════════════════════════════════════
 # 7. YOUTUBE / MEDIA  (preserved interactive feature, anti-ban chain)
@@ -792,7 +1011,8 @@ def download_youtube_audio(url: str, output_path: str = None) -> str:
         if path:
             return path
     raise RuntimeError(f"All download strategies failed for: {url}")
-# // app.py (Part 6/6)
+
+
 # ════════════════════════════════════════════════════════════════════════
 # 8. TELEGRAM HANDLERS
 # ════════════════════════════════════════════════════════════════════════
@@ -824,6 +1044,7 @@ def setup_menu(bot: telebot.TeleBot) -> None:
             BotCommand("senddeals", "🎁 صيد عروض مجانية"),
             BotCommand("sendpapers", "🧪 نشر أبحاث ArXiv"),
             BotCommand("sendmodels", "🤗 نشر نماذج رائجة"),
+            BotCommand("breaking", "🚨 أخبار AI Agents/LLMs عاجلة"),
         ])
     except Exception:
         log.warning("Could not set Telegram command menu")
@@ -833,7 +1054,7 @@ def register_handlers(bot: telebot.TeleBot) -> None:
     """Attach all command + message handlers to the bot instance."""
 
     @bot.message_handler(commands=["status", "fetch", "sendnews", "sendtools",
-                                   "senddeals", "sendpapers", "sendmodels"])
+                                   "senddeals", "sendpapers", "sendmodels", "breaking"])
     def fast_commands(msg):
         cmd = msg.text.split("@")[0].replace("/", "").split()[0]
         if cmd == "status":
@@ -853,6 +1074,7 @@ def register_handlers(bot: telebot.TeleBot) -> None:
                 "senddeals": ("⏳ جاري مسح العروض...", publish_deals),
                 "sendpapers": ("⏳ جاري جلب أبحاث ArXiv...", publish_arxiv),
                 "sendmodels": ("⏳ جاري فحص النماذج الرائجة...", publish_trending_models),
+                "breaking": ("🚨 جاري جمع آخر التطورات العاجلة بمجال الـ AI Agents...", publish_breaking),
             }
             wait_text, fn = jobs[cmd]
             bot.reply_to(msg, wait_text)
