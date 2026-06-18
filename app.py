@@ -1,138 +1,711 @@
+# // app.py (Part 1/6)
 """
-Telegram AI OS — The Ultimate Masterpiece (Long Polling + 100% FREE AI Deals Only + YouTube Anti-Ban)
+Telegram AI OS — Refactored monolith.
+
+Single-file architecture, organised into clearly separated layers:
+    1. CONFIG / ENV
+    2. DATABASE LAYER        (thread-safe SQLite, idempotency)
+    3. LLM ORCHESTRATOR      (Groq + multi-model failover, transcription)
+    4. SOURCES / SCRAPERS    (RSS, GitHub, Reddit, ArXiv, HuggingFace)
+    5. LOCALIZATION PROMPTS  (Iraqi Arabic system prompts)
+    6. PUBLISHERS / JOBS     (scheduled + on-demand broadcasts)
+    7. TELEGRAM HANDLERS     (commands + conversational orchestrator)
+    8. BOOTSTRAP             (main entry point)
+
+All LLM-generated, user-facing text is produced in Iraqi Arabic dialect.
+Heavy initialisation (clients, scheduler, polling) happens inside main(),
+so the module is import-safe and unit-testable.
 """
+
+from __future__ import annotations
+
+import hashlib
+import io
 import logging
 import os
+import random
+import re
+import sqlite3
 import sys
 import threading
 import time
-import re
-import io
-import requests
-import random
-import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
-from datetime import datetime
 
+import feedparser
+import requests
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
-from downloader import UniversalDownloader
+from telebot.types import BotCommand
 
-# yt-dlp import (only used as last resort)
+# Optional 3rd-party modules — degrade gracefully if absent.
+try:
+    from downloader import UniversalDownloader
+except Exception:  # pragma: no cover - optional dependency
+    UniversalDownloader = None
+
 try:
     import yt_dlp
-except ImportError:
+except ImportError:  # pragma: no cover
     yt_dlp = None
 
-# Optional libraries
 try:
     from gtts import gTTS
-except ImportError:
+except ImportError:  # pragma: no cover
     gTTS = None
+
 try:
     import PyPDF2
-except ImportError:
+except ImportError:  # pragma: no cover
     PyPDF2 = None
-try:
-    from youtube_transcript_api import YouTubeTranscriptApi
-except ImportError:
-    YouTubeTranscriptApi = None
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+# ════════════════════════════════════════════════════════════════════════
+# 1. CONFIG / ENV
+# ════════════════════════════════════════════════════════════════════════
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 log = logging.getLogger("ai-os")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+BOT_DATA_DIR = os.environ.get("BOT_DATA_DIR", "/app/data")
 
-if not TELEGRAM_TOKEN or not GROQ_API_KEY:
-    log.critical("النظام متوقف: المفاتيح الأساسية مفقودة.")
-    sys.exit(1)
+DB_PATH = os.path.join(BOT_DATA_DIR, "ai_os.sqlite3")
 
-bot = telebot.TeleBot(TELEGRAM_TOKEN)
-groq_client = Groq(api_key=GROQ_API_KEY)
+# Ordered model failover preference. Intersected at runtime with the models
+# Groq actually serves, so decommissioned names are silently skipped.
+MODEL_PREFERENCES = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-70b-versatile",
+    "llama-3.1-8b-instant",
+    "llama-3.2-90b-text-preview",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+]
 
-# ─────────────── نموذج الذكاء الإفتراضي ───────────────
-def get_best_available_model():
+# Curated AI/ML news feeds. Dead feeds are skipped automatically by feedparser.
+RSS_FEEDS = [
+    "https://openai.com/blog/rss.xml",
+    "https://deepmind.google/blog/rss.xml",
+    "https://blog.google/technology/ai/rss/",
+    "https://news.mit.edu/topic/artificial-intelligence2/feed",
+    "https://techcrunch.com/category/artificial-intelligence/feed/",
+    "https://www.marktechpost.com/feed/",
+    "https://huggingface.co/blog/feed.xml",
+    "https://bair.berkeley.edu/blog/feed.xml",
+]
+
+# Rotating subreddits for the free-AI-deals hunter.
+DEAL_SUBREDDITS = ["MachineLearning", "artificial", "aitools", "softwaredeals", "freebies"]
+
+ARXIV_API = "http://export.arxiv.org/api/query"
+ARXIV_QUERY = "cat:cs.AI+OR+cat:cs.CL+OR+cat:cs.LG"
+
+HF_MODELS_API = "https://huggingface.co/api/models"
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:123.0) Gecko/20100101 Firefox/123.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+]
+
+HTTP_TIMEOUT = 20
+TELEGRAM_MSG_LIMIT = 4000
+
+# In-memory per-user conversational state (volatile by design).
+USER_MEMORY: dict[int, list[dict]] = {}
+USER_STATE: dict[int, str] = {}
+USER_LIBRARY: dict[int, list[str]] = {}
+
+# Module-level singletons, populated in main().
+DB: "Database"
+LLM: "LLMOrchestrator"
+BOT: telebot.TeleBot
+# // app.py (Part 2/6)
+# ════════════════════════════════════════════════════════════════════════
+# 2. DATABASE LAYER  (thread-safe SQLite)
+# ════════════════════════════════════════════════════════════════════════
+
+class Database:
+    """Thread-safe SQLite wrapper guaranteeing idempotent broadcasts.
+
+    A single connection (``check_same_thread=False``) is shared across the
+    APScheduler worker threads and the Telegram polling thread; every access
+    is serialised by ``self._lock`` to eliminate race conditions.
+    """
+
+    def __init__(self, path: str) -> None:
+        Path(os.path.dirname(path) or ".").mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._init_schema()
+        log.info("SQLite ready at %s", path)
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS published_news_hashes (
+                    hash       TEXT PRIMARY KEY,
+                    url        TEXT,
+                    title      TEXT,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS notified_github_tools (
+                    repo_id    INTEGER PRIMARY KEY,
+                    full_name  TEXT,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS notified_arxiv (
+                    arxiv_id   TEXT PRIMARY KEY,
+                    title      TEXT,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS notified_models (
+                    model_id   TEXT PRIMARY KEY,
+                    created_at TEXT
+                );
+                """
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(tz=timezone.utc).isoformat()
+
+    @staticmethod
+    def hash_text(text: str) -> str:
+        return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()
+
+    # ---- news ----------------------------------------------------------
+    def news_is_new(self, key: str) -> bool:
+        h = self.hash_text(key)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM published_news_hashes WHERE hash = ?", (h,)
+            ).fetchone()
+        return row is None
+
+    def news_mark(self, key: str, url: str, title: str) -> None:
+        h = self.hash_text(key)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO published_news_hashes VALUES (?,?,?,?)",
+                (h, url, title, self._now()),
+            )
+            self._conn.commit()
+
+    # ---- github --------------------------------------------------------
+    def repo_is_new(self, repo_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM notified_github_tools WHERE repo_id = ?", (repo_id,)
+            ).fetchone()
+        return row is None
+
+    def repo_mark(self, repo_id: int, full_name: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO notified_github_tools VALUES (?,?,?)",
+                (repo_id, full_name, self._now()),
+            )
+            self._conn.commit()
+
+    # ---- arxiv ---------------------------------------------------------
+    def arxiv_is_new(self, arxiv_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM notified_arxiv WHERE arxiv_id = ?", (arxiv_id,)
+            ).fetchone()
+        return row is None
+
+    def arxiv_mark(self, arxiv_id: str, title: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO notified_arxiv VALUES (?,?,?)",
+                (arxiv_id, title, self._now()),
+            )
+            self._conn.commit()
+
+    # ---- models --------------------------------------------------------
+    def model_is_new(self, model_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM notified_models WHERE model_id = ?", (model_id,)
+            ).fetchone()
+        return row is None
+
+    def model_mark(self, model_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO notified_models VALUES (?,?)",
+                (model_id, self._now()),
+            )
+            self._conn.commit()
+# // app.py (Part 3/6)
+# ════════════════════════════════════════════════════════════════════════
+# 3. LLM ORCHESTRATOR  (Groq + multi-model failover)
+# ════════════════════════════════════════════════════════════════════════
+
+class LLMOrchestrator:
+    """Groq client with ordered model failover and Whisper transcription."""
+
+    def __init__(self, api_key: str) -> None:
+        self.client = Groq(api_key=api_key)
+        self.models = self._resolve_models()
+        log.info("LLM failover chain: %s", self.models)
+
+    def _resolve_models(self) -> list[str]:
+        """Intersect preferences with live availability, preserving order."""
+        try:
+            available = {m.id for m in self.client.models.list().data}
+            chain = [m for m in MODEL_PREFERENCES if m in available]
+            if chain:
+                return chain
+            # Preferences all gone: fall back to any served chat models.
+            return sorted(available)[:4] or [MODEL_PREFERENCES[0]]
+        except Exception:
+            log.warning("Could not list Groq models; using static preferences")
+            return list(MODEL_PREFERENCES)
+
+    def chat(self, system: str, user: str, temperature: float = 0.5,
+             max_tokens: int = 2500) -> str:
+        """Run a completion, failing over model-by-model on any error."""
+        last_err: Optional[Exception] = None
+        for model in self.models:
+            try:
+                resp = self.client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                return resp.choices[0].message.content.strip()
+            except Exception as exc:  # rate limit, 5xx, decommissioned model…
+                last_err = exc
+                log.warning("Model %s failed (%s); failing over", model, exc)
+                continue
+        log.error("All models exhausted: %s", last_err)
+        return "⚠️ كل محركات الذكاء مشغولة هسه. جرب بعد دقيقة لو سمحت."
+
+    def chat_history(self, messages: list[dict], temperature: float = 0.7,
+                     max_tokens: int = 2500) -> str:
+        last_err: Optional[Exception] = None
+        for model in self.models:
+            try:
+                resp = self.client.chat.completions.create(
+                    model=model, messages=messages,
+                    temperature=temperature, max_tokens=max_tokens,
+                )
+                return resp.choices[0].message.content.strip()
+            except Exception as exc:
+                last_err = exc
+                log.warning("Model %s failed (%s); failing over", model, exc)
+                continue
+        log.error("All models exhausted: %s", last_err)
+        return "⚠️ صار خطأ بالمحادثة. جرب مرة لخ."
+
+    def transcribe(self, audio_bytes: bytes) -> Optional[str]:
+        try:
+            return self.client.audio.transcriptions.create(
+                file=("voice.ogg", audio_bytes),
+                model="whisper-large-v3",
+                response_format="text",
+                language="ar",
+            )
+        except Exception as exc:
+            log.error("Whisper transcription failed: %s", exc)
+            return None
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 4. SOURCES / SCRAPERS
+# ════════════════════════════════════════════════════════════════════════
+
+def _strip_html(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
+
+
+def fetch_rss_articles(max_per_feed: int = 6) -> list[dict]:
+    """Aggregate recent entries across all configured AI feeds."""
+    articles: list[dict] = []
+    for url in RSS_FEEDS:
+        try:
+            parsed = feedparser.parse(url)
+            if parsed.bozo and not parsed.entries:
+                log.warning("Skipping bad feed %s: %s", url, parsed.bozo_exception)
+                continue
+            source = parsed.feed.get("title", url)
+            for entry in parsed.entries[:max_per_feed]:
+                link = entry.get("link", "")
+                title = entry.get("title", "").strip()
+                if not (link or title):
+                    continue
+                summary = _strip_html(entry.get("summary", entry.get("description", "")))[:500]
+                articles.append(
+                    {"title": title, "link": link, "summary": summary, "source": source}
+                )
+        except Exception:
+            log.exception("RSS parse failed for %s", url)
+    log.info("Fetched %d RSS articles across %d feeds", len(articles), len(RSS_FEEDS))
+    return articles
+
+
+def _github_headers() -> dict:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "TelegramAINewsBot/2.0",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return headers
+
+
+def search_recent_github_tools(hours: int = 48, limit: int = 15) -> list[dict]:
+    """Search GitHub for AI repos created within the last `hours`."""
+    since = (datetime.now(tz=timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%d")
+    query = f"topic:ai created:>={since}"
+    url = (
+        f"https://api.github.com/search/repositories?q={quote(query)}"
+        f"&sort=stars&order=desc&per_page={min(limit, 100)}"
+    )
     try:
-        models = groq_client.models.list().data
-        available_ids = [m.id for m in models]
-        preferences = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "llama-3.1-70b-versatile",
-            "mixtral-8x7b-32768"
+        resp = requests.get(url, headers=_github_headers(), timeout=HTTP_TIMEOUT)
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        return [
+            {
+                "id": it["id"],
+                "name": it["name"],
+                "full_name": it["full_name"],
+                "description": it.get("description") or "No description",
+                "url": it["html_url"],
+                "stars": it.get("stargazers_count", 0),
+                "language": it.get("language") or "Unknown",
+            }
+            for it in items
         ]
-        for pref in preferences:
-            if pref in available_ids:
-                return pref
-        if available_ids:
-            return available_ids[0]
     except Exception:
-        return "llama-3.3-70b-versatile"
+        log.exception("GitHub recent-tools search failed")
+        return []
 
-SELECTED_MODEL_NAME = get_best_available_model()
 
-USER_MEMORY = {}
-USER_STATE = {}
-USER_LIBRARY = {}
-
-def _get_mem(uid):
-    if uid not in USER_MEMORY:
-        USER_MEMORY[uid] = []
-    return USER_MEMORY[uid]
-
-def _add_mem(uid, role, content):
-    m = _get_mem(uid)
-    m.append({"role": role, "content": content})
-    if len(m) > 12:
-        m.pop(0)
-
-# ─────────────── محركات الذكاء (نص + صوت) ───────────────
-def ai_chat(system, user, temp=0.3):
+def fetch_github_readme(full_name: str, limit_chars: int = 1500) -> str:
+    """Best-effort fetch of a repo README abstract (raw text)."""
     try:
-        response = groq_client.chat.completions.create(
-            model=SELECTED_MODEL_NAME,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            temperature=temp,
-            max_tokens=2500
+        headers = dict(_github_headers())
+        headers["Accept"] = "application/vnd.github.raw"
+        resp = requests.get(
+            f"https://api.github.com/repos/{full_name}/readme",
+            headers=headers, timeout=HTTP_TIMEOUT,
         )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        return f"⚠️ حدث خطأ في محرك الذكاء الاصطناعي: {str(e)}"
+        if resp.status_code == 200:
+            return _strip_html(resp.text)[:limit_chars]
+    except Exception:
+        log.debug("README fetch failed for %s", full_name)
+    return ""
+# // app.py (Part 4/6)
+def fetch_reddit_posts(subreddit: str, limit: int = 25, max_retries: int = 4) -> list[dict]:
+    """Query the official Reddit JSON endpoint with UA rotation + backoff.
 
-def transcribe_audio(file_bytes):
+    Returns a validated list of post dicts; empty list on persistent failure.
+    """
+    url = f"https://www.reddit.com/r/{subreddit}/new.json?limit={limit}"
+    delay = 2.0
+    for attempt in range(1, max_retries + 1):
+        headers = {"User-Agent": random.choice(USER_AGENTS), "Accept": "application/json"}
+        try:
+            resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            if resp.status_code in (429, 500, 502, 503):
+                log.warning("Reddit %s -> %d (attempt %d), backing off %.0fs",
+                            subreddit, resp.status_code, attempt, delay)
+                time.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            # Strict structural validation.
+            children = data.get("data", {}).get("children", [])
+            posts = [
+                c["data"] for c in children
+                if isinstance(c, dict) and c.get("kind") == "t3"
+                and isinstance(c.get("data"), dict) and c["data"].get("title")
+            ]
+            return posts
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("Reddit %s attempt %d failed: %s", subreddit, attempt, exc)
+            time.sleep(delay)
+            delay *= 2
+    log.error("Reddit fetch for r/%s exhausted retries", subreddit)
+    return []
+
+
+def fetch_arxiv_papers(max_results: int = 8) -> list[dict]:
+    """Pull the most recent CS.AI / CS.CL / CS.LG submissions from ArXiv."""
+    url = (
+        f"{ARXIV_API}?search_query={ARXIV_QUERY}"
+        f"&sortBy=submittedDate&sortOrder=descending&max_results={max_results}"
+    )
     try:
-        transcription = groq_client.audio.transcriptions.create(
-            file=("voice.ogg", file_bytes),
-            model="whisper-large-v3",
-            response_format="text",
-            language="ar"
-        )
-        return transcription
-    except Exception as e:
-        log.error(f"Whisper Error: {e}")
-        return None
+        resp = requests.get(url, headers={"User-Agent": random.choice(USER_AGENTS)},
+                            timeout=HTTP_TIMEOUT)
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
+        papers = []
+        for entry in parsed.entries:
+            raw_id = entry.get("id", "")
+            arxiv_id = re.sub(r"v\d+$", "", raw_id.rsplit("/", 1)[-1])
+            papers.append(
+                {
+                    "arxiv_id": arxiv_id,
+                    "title": _strip_html(entry.get("title", "")),
+                    "abstract": _strip_html(entry.get("summary", ""))[:1200],
+                    "link": entry.get("link", raw_id),
+                }
+            )
+        return papers
+    except Exception:
+        log.exception("ArXiv fetch failed")
+        return []
 
-# ─────────────── استخراج ID فيديو يوتيوب ───────────────
+
+def fetch_trending_models(limit: int = 20) -> list[dict]:
+    """Fetch trending text-generation models from the HuggingFace Hub API."""
+    params = {"sort": "trending", "limit": limit, "filter": "text-generation"}
+    try:
+        resp = requests.get(
+            HF_MODELS_API, params=params,
+            headers={"User-Agent": random.choice(USER_AGENTS)}, timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        models = []
+        for m in data:
+            mid = m.get("id") or m.get("modelId")
+            if mid:
+                models.append(
+                    {"id": mid, "likes": m.get("likes", 0), "downloads": m.get("downloads", 0)}
+                )
+        return models
+    except Exception:
+        log.exception("HuggingFace trending fetch failed")
+        return []
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 5. LOCALIZATION PROMPTS  (Iraqi Arabic)
+# ════════════════════════════════════════════════════════════════════════
+
+# Shared style guard appended to every broadcast prompt.
+_IRAQI_STYLE = (
+    "اكتب باللهجة العراقية التقنية الحماسية. خلي المصطلحات التقنية بالإنكليزية "
+    "(AI, Machine Learning, GitHub, API...). استخدم رموز تعبيرية مناسبة. "
+    "⚠️ ممنوع استخدام علامات الماركداون (نجوم * أو شارحات #)."
+)
+
+NEWS_PROMPT = (
+    "أنت محرر أخبار ذكاء اصطناعي عراقي محترف. استلمت مجموعة مقالات اليوم. "
+    "اكتب 'نشرة أخبار AI يومية' مشوقة تستعرض أهم العناوين، كل خبر بجملتين أو ثلاث "
+    "مع ذكر المصدر والرابط. " + _IRAQI_STYLE
+)
+
+GITHUB_PROMPT = (
+    "أنت مبرمج ومستشار أدوات ذكاء اصطناعي عراقي. استلمت قائمة أدوات GitHub جديدة "
+    "مع وصفها و README. اشرح لكل أداة فائدتها العملية (use-case) باختصار، واذكر "
+    "النجوم واللغة والرابط. " + _IRAQI_STYLE
+)
+
+DEALS_PROMPT = (
+    "أنت صياد صفقات عراقي متشدد. استلمت قائمة منشورات. مهمتك استخراج أدوات/خدمات "
+    "(ذكاء اصطناعي AI) المجانية بالكامل 100% فقط. تجاهل: التخفيضات والخصومات، "
+    "النقاشات والأخبار والمقالات، الكورسات والفيديوهات، وأي شي مو AI. "
+    "إذا ما لكيت أي أداة AI مجانية بالكامل، رد بكلمة 'NULL' فقط وبدون أي شي ثاني. "
+    "إذا لكيت، اكتب تنبيه لكل أداة يحتوي: الاسم، شرح مبسط للفائدة، والرابط. " + _IRAQI_STYLE
+)
+
+ARXIV_PROMPT = (
+    "أنت باحث ذكاء اصطناعي عراقي. استلمت ملخصات (abstracts) لأبحاث CS.AI جديدة. "
+    "لخص الفكرة الأساسية والـ breakthrough لكل بحث بجملتين بأسلوب مبسط، واذكر العنوان "
+    "والرابط. " + _IRAQI_STYLE
+)
+
+MODELS_PROMPT = (
+    "أنت متابع تقني عراقي لنماذج الذكاء الاصطناعي مفتوحة المصدر. استلمت قائمة نماذج "
+    "text-generation رائجة جديدة على HuggingFace. اكتب تنبيه قصير يعرّف بكل نموذج "
+    "(الاسم وشنو يميزه إذا تعرف) ورابطه على https://huggingface.co/. " + _IRAQI_STYLE
+)
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 6. PUBLISHERS / JOBS
+# ════════════════════════════════════════════════════════════════════════
+
+def _send_long(chat_id: str, text: str) -> None:
+    """Send text to Telegram, chunking on the 4096-char limit."""
+    if not text:
+        return
+    for i in range(0, len(text), TELEGRAM_MSG_LIMIT):
+        chunk = text[i : i + TELEGRAM_MSG_LIMIT]
+        try:
+            BOT.send_message(chat_id, chunk)
+        except Exception:
+            log.exception("Failed to send Telegram chunk")
+
+
+def publish_news(limit: int = 8) -> str:
+    """Aggregate RSS, dedup via SQLite, translate to Iraqi Arabic, broadcast."""
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    articles = fetch_rss_articles()
+    fresh = [a for a in articles if a["link"] and DB.news_is_new(a["link"])]
+    if not fresh:
+        return "📭 ما كو أخبار AI جديدة اليوم."
+    batch = fresh[:limit]
+
+    block = "\n\n".join(
+        f"العنوان: {a['title']}\nالمصدر: {a['source']}\n"
+        f"الملخص: {a['summary']}\nالرابط: {a['link']}"
+        for a in batch
+    )
+    bulletin = LLM.chat(NEWS_PROMPT, block, temperature=0.6)
+    _send_long(CHAT_ID, "📰 نشرة أخبار الذكاء الاصطناعي\n\n" + bulletin)
+
+    for a in batch:
+        DB.news_mark(a["link"], a["link"], a["title"])
+    return f"✅ تم نشر {len(batch)} خبر جديد."
+
+
+def publish_github_tools(limit: int = 5) -> str:
+    """Find new AI repos, ingest READMEs, localize, broadcast."""
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    repos = search_recent_github_tools()
+    fresh = [r for r in repos if DB.repo_is_new(r["id"])][:limit]
+    if not fresh:
+        return "📭 ما كو أدوات GitHub جديدة."
+
+    blocks = []
+    for r in fresh:
+        readme = fetch_github_readme(r["full_name"])
+        blocks.append(
+            f"الاسم: {r['full_name']}\nالوصف: {r['description']}\n"
+            f"⭐ {r['stars']} | اللغة: {r['language']}\nالرابط: {r['url']}\n"
+            f"README: {readme[:800] or 'غير متوفر'}"
+        )
+    localized = LLM.chat(GITHUB_PROMPT, "\n\n---\n\n".join(blocks), temperature=0.5)
+    _send_long(CHAT_ID, "🛠️ أدوات GitHub جديدة\n\n" + localized)
+
+    for r in fresh:
+        DB.repo_mark(r["id"], r["full_name"])
+    return f"✅ تم نشر {len(fresh)} أداة جديدة."
+# // app.py (Part 5/6)
+def publish_deals() -> str:
+    """Scan subreddits via official JSON, filter free AI tools, broadcast."""
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    random.shuffle(DEAL_SUBREDDITS)
+    posts: list[dict] = []
+    for sub in DEAL_SUBREDDITS[:3]:
+        posts.extend(fetch_reddit_posts(sub, limit=20))
+        if len(posts) >= 40:
+            break
+    if not posts:
+        return "⚠️ Reddit ما رجّع بيانات (ممكن rate limit أو حظر IP)."
+
+    block = "\n\n".join(
+        f"العنوان: {p.get('title','')}\nالرابط: {p.get('url','')}" for p in posts[:40]
+    )
+    result = LLM.chat(DEALS_PROMPT, block, temperature=0.0)
+    if result.strip().upper().startswith("NULL"):
+        return "⚠️ مسحت Reddit وما لكيت أدوات AI مجانية بالكامل اليوم."
+    _send_long(CHAT_ID, "🎁 عروض AI مجانية 100%\n\n" + result)
+    return "✅ تم نشر عرض/أدوات AI مجانية."
+
+
+def publish_arxiv(top_n: int = 3) -> str:
+    """Summarize the top new ArXiv CS.AI papers in Iraqi Arabic."""
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    papers = fetch_arxiv_papers()
+    fresh = [p for p in papers if p["arxiv_id"] and DB.arxiv_is_new(p["arxiv_id"])][:top_n]
+    if not fresh:
+        return "📭 ما كو أبحاث ArXiv جديدة."
+
+    block = "\n\n".join(
+        f"العنوان: {p['title']}\nالملخص: {p['abstract']}\nالرابط: {p['link']}"
+        for p in fresh
+    )
+    summary = LLM.chat(ARXIV_PROMPT, block, temperature=0.4)
+    _send_long(CHAT_ID, "🧪 أحدث أبحاث الذكاء الاصطناعي (ArXiv)\n\n" + summary)
+
+    for p in fresh:
+        DB.arxiv_mark(p["arxiv_id"], p["title"])
+    return f"✅ تم نشر {len(fresh)} بحث جديد."
+
+
+def publish_trending_models(top_n: int = 5) -> str:
+    """Notify the channel of newly-trending open-source LLMs."""
+    if not CHAT_ID:
+        return "❌ CHAT_ID مفقود."
+    models = fetch_trending_models()
+    fresh = [m for m in models if DB.model_is_new(m["id"])][:top_n]
+    if not fresh:
+        return "📭 ما كو نماذج رائجة جديدة."
+
+    block = "\n".join(
+        f"النموذج: {m['id']} | ❤️ {m['likes']} | ⬇️ {m['downloads']}" for m in fresh
+    )
+    note = LLM.chat(MODELS_PROMPT, block, temperature=0.4)
+    _send_long(CHAT_ID, "🤗 نماذج Open-Source رائجة جديدة\n\n" + note)
+
+    for m in fresh:
+        DB.model_mark(m["id"])
+    return f"✅ تم نشر {len(fresh)} نموذج جديد."
+
+
+# ════════════════════════════════════════════════════════════════════════
+# 7. YOUTUBE / MEDIA  (preserved interactive feature, anti-ban chain)
+# ════════════════════════════════════════════════════════════════════════
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks", "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.moomoo.me", "https://pipedapi.syncpundit.io",
+]
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net", "https://iv.ggtyler.dev",
+    "https://invidious.lunar.icu", "https://yt.artemislena.eu",
+]
+
+
 def _extract_video_id(url: str) -> str:
     patterns = [
-        r'(?:youtube\.com/watch\?v=)([^&\n?#]+)',
-        r'(?:youtu\.be/)([^?\n]+)',
-        r'(?:youtube\.com/embed/)([^?\n]+)',
-        r'(?:youtube\.com/shorts/)([^?\n]+)',
+        r"(?:youtube\.com/watch\?v=)([^&\n?#]+)",
+        r"(?:youtu\.be/)([^?\n]+)",
+        r"(?:youtube\.com/embed/)([^?\n]+)",
+        r"(?:youtube\.com/shorts/)([^?\n]+)",
     ]
     for pat in patterns:
         m = re.search(pat, url)
         if m:
             return m.group(1)
-    if re.fullmatch(r'[A-Za-z0-9_-]{11}', url):
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", url):
         return url
     raise ValueError(f"Cannot extract video ID from: {url}")
+
 
 def is_youtube_url(url: str) -> bool:
     try:
@@ -140,506 +713,350 @@ def is_youtube_url(url: str) -> bool:
         return True
     except ValueError:
         return False
-# ─────────────── نظام التحميل المضاد للحظر (Piped → Cobalt → Invidious → yt‑dlp android) ───────────────
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
-    "https://pipedapi.moomoo.me",
-    "https://pipedapi.syncpundit.io",
-    "https://pipedapi.lunar.icu",
-]
+
+
+def _stream_to_file(stream_url: str, path: Path) -> None:
+    with requests.get(stream_url, stream=True, timeout=120,
+                      headers={"User-Agent": random.choice(USER_AGENTS)}) as r:
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+
 
 def _download_piped(video_id: str, out_dir: Path) -> Optional[str]:
     random.shuffle(PIPED_INSTANCES)
-    for instance in PIPED_INSTANCES[:4]:
+    for inst in PIPED_INSTANCES:
         try:
-            api_url = f"{instance}/streams/{video_id}"
-            resp = requests.get(api_url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
-            if resp.status_code != 200:
+            data = requests.get(f"{inst}/streams/{video_id}", timeout=8,
+                                headers={"User-Agent": "Mozilla/5.0"}).json()
+            streams = data.get("audioStreams", [])
+            if not streams:
                 continue
-            data = resp.json()
-            audio_streams = data.get("audioStreams", [])
-            if not audio_streams:
+            best = max(streams, key=lambda x: x.get("bitrate", 0) or 0)
+            if not best.get("url"):
                 continue
-            best = max(audio_streams, key=lambda x: x.get("bitrate", 0) if isinstance(x.get("bitrate"), (int, float)) else 0)
-            stream_url = best.get("url")
-            if not stream_url:
-                continue
-            title = re.sub(r'[<>:"/\\|?*]', '_', data.get("title", "audio"))
-            ext = best.get("format", "m4a")
-            if ext not in ("m4a", "webm", "opus", "mp3", "aac"):
-                ext = "m4a"
-            filename = out_dir / f"{video_id}_{title}.{ext}"
-            with requests.get(stream_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as r:
-                r.raise_for_status()
-                with open(filename, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        f.write(chunk)
-            # convert to m4a if needed
-            if ext in ("opus", "webm"):
-                m4a_file = out_dir / f"{video_id}_{title}.m4a"
-                os.system(f'ffmpeg -y -i "{filename}" -vn -c:a aac -b:a 128k "{m4a_file}" >/dev/null 2>&1')
-                if m4a_file.exists() and m4a_file.stat().st_size > 0:
-                    os.remove(filename)
-                    filename = m4a_file
-            return str(filename)
-        except Exception as e:
-            log.warning(f"Piped download failed for {instance}: {e}")
-            continue
+            path = out_dir / f"{video_id}.m4a"
+            _stream_to_file(best["url"], path)
+            return str(path)
+        except Exception as exc:
+            log.warning("Piped %s failed: %s", inst, exc)
     return None
 
-COBALT_INSTANCES = [
-    "https://api.cobalt.tools",
-    "https://co.wuk.sh/api/json",
-]
-
-def _download_cobalt(url: str, out_dir: Path) -> Optional[str]:
-    for api_base in COBALT_INSTANCES:
-        try:
-            headers = {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "X-Requested-With": "XMLHttpRequest",
-            }
-            for aformat in ("mp3", "m4a"):
-                payload = {
-                    "url": url,
-                    "aFormat": aformat,
-                    "filenameStyle": "basic",
-                }
-                resp = requests.post(api_base, json=payload, headers=headers, timeout=15)
-                if resp.status_code != 200:
-                    continue
-                data = resp.json()
-                if data.get("status") != "success":
-                    continue
-                stream_url = data.get("url")
-                if not stream_url:
-                    continue
-                title = data.get("filename", "audio").rsplit(".", 1)[0]
-                safe_title = re.sub(r'[<>:"/\\|?*]', '_', title)
-                out_path = out_dir / f"{safe_title}.{aformat}"
-                with requests.get(stream_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as r:
-                    r.raise_for_status()
-                    with open(out_path, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                return str(out_path)
-        except Exception as e:
-            log.warning(f"Cobalt download failed for {api_base}: {e}")
-            continue
-    return None
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net",
-    "https://iv.ggtyler.dev",
-    "https://invidious.lunar.icu",
-    "https://yt.artemislena.eu",
-    "https://vid.puffyan.us",
-    "https://invidious.snopyta.org",
-    "https://invidious.fdn.fr",
-    "https://invidious.flokinet.to",
-]
 
 def _download_invidious(video_id: str, out_dir: Path) -> Optional[str]:
     random.shuffle(INVIDIOUS_INSTANCES)
-    for inst in INVIDIOUS_INSTANCES[:5]:
+    for inst in INVIDIOUS_INSTANCES:
         try:
             info = requests.get(f"{inst}/api/v1/videos/{video_id}", timeout=10,
                                 headers={"User-Agent": "Mozilla/5.0"}).json()
-            adaptive = info.get("adaptiveFormats", []) + info.get("formatStreams", [])
-            audio_fmts = [f for f in adaptive if f.get("type", "").startswith("audio/") or
-                          "audio" in f.get("typeQualifier", "") or (f.get("container") in ("webm", "m4a", "opus"))]
-            if not audio_fmts:
+            fmts = info.get("adaptiveFormats", []) + info.get("formatStreams", [])
+            audio = [f for f in fmts if "audio" in f.get("type", "")]
+            if not audio or not audio[0].get("url"):
                 continue
-            best = max(audio_fmts, key=lambda f: f.get("bitrate", "0").replace("k", ""))
-            stream_url = best.get("url")
-            if not stream_url:
-                continue
-            title = re.sub(r'[<>:"/\\|?*]', '_', info.get("title", "audio"))
-            ext = "m4a" if "m4a" in best.get("type", "") else "opus"
-            filename = out_dir / f"{video_id}_{title}.{ext}"
-            with requests.get(stream_url, stream=True, timeout=120, headers={"User-Agent": "Mozilla/5.0"}) as r:
-                r.raise_for_status()
-                with open(filename, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        f.write(chunk)
-            if ext in ("opus", "webm"):
-                m4a_file = out_dir / f"{video_id}_{title}.m4a"
-                os.system(f'ffmpeg -y -i "{filename}" -vn -c:a aac -b:a 128k "{m4a_file}" >/dev/null 2>&1')
-                if m4a_file.exists() and m4a_file.stat().st_size > 0:
-                    os.remove(filename)
-                    filename = m4a_file
-            return str(filename)
-        except Exception as e:
-            log.warning(f"Invidious {inst} failed: {e}")
-            continue
+            path = out_dir / f"{video_id}.m4a"
+            _stream_to_file(audio[0]["url"], path)
+            return str(path)
+        except Exception as exc:
+            log.warning("Invidious %s failed: %s", inst, exc)
     return None
 
-def _ytdlp_android_fallback(url: str, out_dir: Path) -> Optional[str]:
+
+def _ytdlp_fallback(url: str, out_dir: Path) -> Optional[str]:
     if not yt_dlp:
         return None
-    ydl_opts = {
+    opts = {
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "geo_bypass": True,
+        "quiet": True, "no_warnings": True, "geo_bypass": True,
         "extractor_args": {"youtube": {"player_client": ["android"]}},
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
     }
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            filepath = ydl.prepare_filename(info)
-            candidates = list(out_dir.glob(f"{info['id']}*.m4a"))
-            if candidates:
-                return str(candidates[0])
-    except Exception as e:
-        log.error(f"yt-dlp android fallback failed: {e}")
+            cands = list(out_dir.glob(f"{info['id']}*"))
+            return str(cands[0]) if cands else None
+    except Exception as exc:
+        log.error("yt-dlp fallback failed: %s", exc)
     return None
 
-def download_youtube_audio(url: str, output_path: str = "/app/data") -> str:
-    out_dir = Path(output_path)
+
+def download_youtube_audio(url: str, output_path: str = None) -> str:
+    out_dir = Path(output_path or BOT_DATA_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
-    video_id = _extract_video_id(url)
-
-    path = _download_piped(video_id, out_dir)
-    if path:
-        log.info("Downloaded via Piped")
-        return path
-
-    path = _download_cobalt(url, out_dir)
-    if path:
-        log.info("Downloaded via Cobalt")
-        return path
-
-    path = _download_invidious(video_id, out_dir)
-    if path:
-        log.info("Downloaded via Invidious")
-        return path
-
-    path = _ytdlp_android_fallback(url, out_dir)
-    if path:
-        log.info("Downloaded via yt-dlp android")
-        return path
-
+    vid = _extract_video_id(url)
+    for fn in (lambda: _download_piped(vid, out_dir),
+               lambda: _download_invidious(vid, out_dir),
+               lambda: _ytdlp_fallback(url, out_dir)):
+        path = fn()
+        if path:
+            return path
     raise RuntimeError(f"All download strategies failed for: {url}")
+# // app.py (Part 6/6)
+# ════════════════════════════════════════════════════════════════════════
+# 8. TELEGRAM HANDLERS
+# ════════════════════════════════════════════════════════════════════════
 
-# ─────────────── دوال القراءة والبحث ───────────────
-def read_web(url):
-    try:
-        if is_youtube_url(url):
-            try:
-                audio_path = download_youtube_audio(url)
-                with open(audio_path, "rb") as f:
-                    audio_bytes = f.read()
-                os.remove(audio_path)
-                transcript = transcribe_audio(audio_bytes)
-                if transcript:
-                    return transcript[:8000]
-                else:
-                    return "⚠️ فشل تحويل صوت الفيديو إلى نص."
-            except Exception as e:
-                log.error(f"YouTube read_web failed: {e}")
-                return f"⚠️ خطأ أثناء معالجة فيديو يوتيوب: {str(e)}"
-        else:
-            r = requests.get(url, timeout=10)
-            return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', r.text))[:8000]
-    except Exception:
-        return "⚠️ خطأ في قراءة الرابط."
+def _get_mem(uid: int) -> list[dict]:
+    return USER_MEMORY.setdefault(uid, [])
 
-def search_github(query, limit=5):
-    headers = {"Accept": "application/vnd.github+json"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ.get('GITHUB_TOKEN')}"
-    try:
-        clean_query = query.replace(",", " ").replace(".", "").replace('"', '').replace("keywords:", "").strip()
-        r = requests.get(
-            f"https://api.github.com/search/repositories?q={quote(clean_query)}&sort=stars&per_page={limit}",
-            headers=headers,
-            timeout=10
-        )
-        r.raise_for_status()
-        return r.json().get("items", [])
-    except Exception:
-        return []
-# ─────────────── جدولة النشرات اليومية ───────────────
-def daily_channel_publisher():
-    if not CHAT_ID:
-        return "❌ خطأ: لم تقم بإضافة CHAT_ID في إعدادات البيئة."
-    try:
-        ai_topics = ["topic:ai-agent", "topic:llm", "topic:generative-ai", "langchain", "crewai"]
-        selected_query = random.choice(ai_topics)
-        repos = search_github(selected_query, limit=5)
-        if not repos:
-            return "⚠️ لم يتم العثور على أدوات جديدة."
-        tools_info = ""
-        for i, repo in enumerate(repos, 1):
-            tools_info += f"أداة {i}:\nالاسم: {repo['name']}\nالوصف: {repo.get('description', 'لا يوجد')}\nالرابط: {repo['html_url']}\n\n"
-        system_instruction = (
-            "أنت خبير ذكاء اصطناعي ومبرمج عراقي. اكتب 'نشرة أخبار تقنية شاملة' لقناتك على تليكرام. "
-            "المنشور يجب أن يستعرض جميع الأدوات، اذكر اسم الأداة وفائدتها ورابطها. اكتب بلهجة عراقية تقنية وحماسية. "
-            "استخدم الرموز التعبيرية. ⚠️ ممنوع استخدام علامات النجمة أو الشارحة (Markdown)."
-        )
-        msg_content = ai_chat(system_instruction, tools_info, temp=0.7)
-        bot.send_message(CHAT_ID, msg_content[:4090])
-        return f"✅ تم صيد ونشر النشرة اليومية! ({selected_query})"
-    except Exception as e:
-        return f"❌ فشل النشر: {str(e)}"
 
-def deals_hunter_publisher():
-    if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
-    subreddits = ["softwaredeals", "AItools", "freebies", "InternetIsBeautiful", "AppHookup"]
-    selected_sub = random.choice(subreddits)
-    api_url = f"https://api.pullpush.io/reddit/search/submission/?subreddit={selected_sub}&size=20"
-    try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AI-Hunter/6.0"}
-        response = requests.get(api_url, headers=headers, timeout=20)
-        try:
-            data = response.json()
-        except ValueError:
-            return f"⚠️ المصدر أرجع بيانات غير مقروءة مؤقتاً."
-        posts = data.get("data", [])
-        if not posts:
-            return f"⚠️ لم يتم العثور على منشورات في ({selected_sub})."
-        deals_raw_text = ""
-        for post in posts:
-            deals_raw_text += f"العنوان: {post.get('title', '')}\nالرابط: {post.get('url', '')}\n\n"
-        if not deals_raw_text.strip():
-            return "⚠️ لا توجد عروض قابلة للفلترة."
-        system_instruction = (
-            "أنت صياد صفقات عراقي متشدد جداً. استلمت قائمة من الروابط والمنشورات. "
-            "مهمتك الوحيدة: استخراج المشاريع والأدوات التي توفر **(خدمات ذكاء اصطناعي AI) مجانية بالكامل 100% فقط**. "
-            "⚠️ الممنوعات المطلقة (تجاهلها فوراً): "
-            "1. أي تخفيض أو خصم على السعر (نريد المجاني فقط). "
-            "2. النقاشات، الأخبار، المقالات، والأسئلة. "
-            "3. الفيديوهات، الكورسات، أو دورات الماجستير. "
-            "4. أي برنامج لا يعتمد على الذكاء الاصطناعي بشكل أساسي. "
-            "إذا لم تجد أداة أو موقع ذكاء اصطناعي (مجاني 100%)، توقف فوراً وأجب بكلمة 'NULL' فقط. "
-            "أما إذا وجدت عرضاً حقيقياً، اكتب تنبيهاً لقناتك بلهجة عراقية يحتوي على: اسم الأداة، شرح مبسط جداً لفائدتها، والرابط. "
-            "⚠️ ممنوع استخدام علامات الماركداون للتنسيق."
-        )
-        filtered_deal_msg = ai_chat(system_instruction, deals_raw_text, temp=0.0)
-        if filtered_deal_msg.strip() == "NULL":
-            return f"⚠️ تم مسح ({selected_sub}) ولم أجد أدوات (AI) مجانية بالكامل اليوم. سأستمر بالبحث لاحقاً."
-        bot.send_message(CHAT_ID, filtered_deal_msg[:4090])
-        return f"✅ تم صيد ونشر أداة (AI) مجانية بالكامل! ({selected_sub})"
-    except Exception as e:
-        return f"❌ خطأ داخلي أثناء صيد العروض: {str(e)}"
+def _add_mem(uid: int, role: str, content: str) -> None:
+    mem = _get_mem(uid)
+    mem.append({"role": role, "content": content})
+    if len(mem) > 12:
+        mem.pop(0)
 
-# ─────────────── واجهة التليكرام والقائمة ───────────────
-def setup_menu():
+
+def setup_menu(bot: telebot.TeleBot) -> None:
     try:
         bot.set_my_commands([
             BotCommand("start", "🚀 تشغيل النظام"),
             BotCommand("status", "📊 حالة السيرفر"),
+            BotCommand("chat", "💬 وضع الدردشة الذكية"),
             BotCommand("dl", "📥 وضع التحميل"),
-            BotCommand("sendnews", "📤 نشر الأدوات الجديدة"),
-            BotCommand("senddeals", "🎁 صيد عروض مجانية 100%"),
-            BotCommand("build", "🏗️ وضع هندسة المشاريع"),
-            BotCommand("fetch", "📦 سحب كود مشروع"),
+            BotCommand("build", "🏗️ هندسة المشاريع"),
             BotCommand("prompt", "🎯 مهندس الأوامر"),
+            BotCommand("fetch", "📦 سحب كود مشروع"),
             BotCommand("library", "🔖 مكتبتي"),
-            BotCommand("webhook", "🪝 رابط Webhook"),
-            BotCommand("chat", "💬 وضع الدردشة العادية")
+            BotCommand("sendnews", "📰 نشر أخبار AI"),
+            BotCommand("sendtools", "🛠️ نشر أدوات GitHub"),
+            BotCommand("senddeals", "🎁 صيد عروض مجانية"),
+            BotCommand("sendpapers", "🧪 نشر أبحاث ArXiv"),
+            BotCommand("sendmodels", "🤗 نشر نماذج رائجة"),
         ])
     except Exception:
-        pass
+        log.warning("Could not set Telegram command menu")
 
-@bot.message_handler(commands=["status", "fetch", "sendnews", "senddeals"])
-def fast_commands(msg):
-    cmd = msg.text.split('@')[0].replace("/", "")
-    if cmd == "status":
-        bot.reply_to(msg, f"✅ حالة البوت: شغال ومستقر (VPS Long Polling)\nمحرك الذكاء: {SELECTED_MODEL_NAME}\nالمستمع الصوتي: نشط 🎙️\nمهندس المشاريع: نشط 🏗️")
-    elif cmd == "fetch":
-        bot.reply_to(msg, "📦 أرسل لي رابط أي مستودع GitHub لسحبه.")
-    elif cmd == "sendnews":
-        bot.reply_to(msg, "⏳ جاري فحص GitHub لاقتناص الأدوات...")
-        bot.reply_to(msg, daily_channel_publisher())
-    elif cmd == "senddeals":
-        bot.reply_to(msg, "⏳ جاري مسح الويب لفلترة الأدوات والاشتراكات المجانية بالكامل 100%...")
-        bot.reply_to(msg, deals_hunter_publisher())
 
-@bot.message_handler(commands=["start", "build", "prompt", "library", "webhook", "chat", "dl"])
-def cmd_handler(msg):
-    uid = msg.from_user.id
-    cmd = msg.text.split('@')[0].replace("/", "")
-    USER_STATE[uid] = cmd
+def register_handlers(bot: telebot.TeleBot) -> None:
+    """Attach all command + message handlers to the bot instance."""
 
-    if cmd == "library":
-        saved = USER_LIBRARY.get(uid, [])
-        if saved:
-            bot.reply_to(msg, "🔖 الأدوات المحفوظة:\n\n" + "\n".join(saved))
-        else:
-            bot.reply_to(msg, "مكتبتك فارغة.")
-        USER_STATE[uid] = "chat"
-    elif cmd == "webhook":
-        bot.reply_to(msg, "🪝 ميزة الـ Webhook معطلة حالياً. النظام يعمل بكفاءة بدونها.")
-        USER_STATE[uid] = "chat"
-    elif cmd == "build":
-        bot.reply_to(msg, "🏗️ **وضع هندسة المشاريع:**\nاكتبلي فكرة مشروعك (أو دز بصمة)، وراح انطيك التقنيات المناسبة، خطة عمل، وطريقة الربح منه!")
-    elif cmd == "dl":
-        bot.reply_to(msg, "📥 **تم تفعيل وضع التحميل:**\nدزلي هسه أي رابط (يوتيوب، انستا، الخ..) وراح اسحبه الك مباشرة.\n(إذا تريد تلغي التحميل، اضغط /chat).")
-    elif cmd == "start":
-        bot.reply_to(msg, "🚀 أهلاً بك! النظام يعمل بصورة صحيحة ومستعد لتلقي الأوامر.")
-        USER_STATE[uid] = "chat"
-    elif cmd == "chat":
-        bot.reply_to(msg, "💬 **تم تفعيل وضع الدردشة الذكية:**\nتفضل اسألني أي شي أو دزلي بصمة صوت.")
-    elif cmd == "prompt":
-        bot.reply_to(msg, "🎯 **وضع مهندس الأوامر:**\nأرسل لي الآن الفكرة أو النص الذي تريد تحويله إلى أمر (Prompt) احترافي ودقيق.")
-    else:
-        bot.reply_to(msg, f"⚙️ تم تفعيل وضع: {cmd.upper()}\nأرسل طلبك الآن.")
-@bot.message_handler(content_types=['document'])
-def handle_incoming_files(msg):
-    bot.reply_to(msg, "⏳ جاري قراءة الملف بعمق (Deep Research)...")
-    try:
-        file_info = bot.get_file(msg.document.file_id)
-        downloaded = bot.download_file(file_info.file_path)
-        text = ""
-        if msg.document.file_name.endswith(".pdf") and PyPDF2:
-            pdf = PyPDF2.PdfReader(io.BytesIO(downloaded))
-            text = " ".join([p.extract_text() for p in pdf.pages if p.extract_text()])
-        else:
-            text = downloaded.decode('utf-8')
-        sys_prompt = "أنت باحث ذكي. اقرأ هذا المستند بعمق واستخرج: 1. الخلاصة المفيدة. 2. النقاط القابلة للتطبيق العملي (كيف أستفيد منه الآن)."
-        bot.reply_to(msg, ai_chat(sys_prompt, text[:15000]))
-    except Exception:
-        bot.reply_to(msg, "⚠️ مشكلة بقراءة الملف.")
-
-@bot.message_handler(content_types=['text', 'voice'])
-def core_message_orchestrator(msg):
-    if msg.content_type == 'text' and msg.text.startswith('/'):
-        return
-    uid = msg.from_user.id
-    state = USER_STATE.get(uid, "chat")
-
-    try:
-        bot.send_chat_action(msg.chat.id, "typing")
-    except Exception:
-        pass
-
-    text = ""
-    if msg.content_type == 'voice':
-        bot.reply_to(msg, "🎙️ جاري الاستماع وتحويل بصمتك إلى نص...")
-        try:
-            file_info = bot.get_file(msg.voice.file_id)
-            downloaded = bot.download_file(file_info.file_path)
-            voice_text = transcribe_audio(downloaded)
-            if not voice_text:
-                raise Exception("Whisper Failed")
-            text = voice_text
-            bot.reply_to(msg, f"📝 **سمعتك تكول:**\n{text}\n\n⏳ جاري تنفيذ الطلب...")
-        except Exception:
-            bot.reply_to(msg, "⚠️ عذراً، فشل تحويل الصوت لنص.")
-            return
-    else:
-        text = msg.text.strip()
-
-    # ═══════ أوضاع مختلفة ═══════
-    if state == "dl":
-        if not text.startswith("http"):
-            bot.reply_to(msg, "⚠️ هذا مو رابط صحيح. دزلي رابط شغال، أو اضغط /chat حتى نلغي التحميل ونرجع نسولف.")
-            return
-        bot.reply_to(msg, "⏳ جاري التحليل والتحميل بوضع (تخطي الحظر)...")
-        if is_youtube_url(text):
-            try:
-                audio_path = download_youtube_audio(text)
-                with open(audio_path, 'rb') as f:
-                    bot.send_audio(CHAT_ID, f, caption="✅ تم تحميل الصوت بتخطي الحظر.")
-                os.remove(audio_path)
-                bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
-            except Exception as e:
-                bot.reply_to(msg, f"❌ فشل تحميل اليوتيوب: {str(e)}")
-        else:
-            try:
-                dl_engine = UniversalDownloader()
-                result = dl_engine.download_media(text)
-                if result["type"] == "direct":
-                    with open(result["path"], 'rb') as f:
-                        bot.send_document(CHAT_ID, f, caption=f"✅ تم التحميل المباشر:\n{result['title']}")
-                    os.remove(result["path"])
-                    bot.reply_to(msg, "✅ تم رفع الملف لقناتك بنجاح.")
-                elif result["type"] == "link":
-                    msg_text = f"📦 **ملف ضخم (تجاوز 50MB)**\n\n📌 الاسم: {result['title']}\n🔗 رابط التحميل السريع:\n{result['url']}"
-                    bot.send_message(CHAT_ID, msg_text)
-                    bot.reply_to(msg, "✅ الملف كبير، رفعتلك رابط التحميل المباشر بقناتك.")
-            except Exception as e:
-                bot.reply_to(msg, f"❌ فشل التحميل: {str(e)}")
-
-    elif state == "build":
-        if not text:
-            bot.reply_to(msg, "⚠️ أرسل فكرة مشروعك لو سمحت.")
-            return
-        system_prompt = (
-            "أنت مهندس برمجيات ومستشار تقني عراقي. سأعطيك فكرة مشروع، وأريد منك:\n"
-            "1. تلخيص الفكرة بجملتين.\n"
-            "2. التقنيات والأدوات المقترحة (مع ذكر السبب).\n"
-            "3. خطة عمل خطوة بخطوة (من الصفر حتى الإطلاق).\n"
-            "4. طرق الربح الممكنة.\n"
-            "اكتب كل شيء بلهجة عراقية محترفة ومشوقة، مع رموز تعبيرية مناسبة. ⚠️ ممنوع استخدام علامات الماركداون."
-        )
-        reply = ai_chat(system_prompt, text, temp=0.5)
-        bot.reply_to(msg, reply)
-
-    elif state == "prompt":
-        if not text:
-            bot.reply_to(msg, "⚠️ أرسل النص أو الفكرة التي تريد تحويلها إلى Prompt.")
-            return
-        system_prompt = (
-            "أنت مهندس أوامر (Prompt Engineer) محترف. سأعطيك وصفاً غامضاً أو فكرة، وأريدك أن تحولها إلى أمر (Prompt) دقيق وواضح جداً يمكن استخدامه مع نماذج الذكاء الاصطناعي مباشرة. "
-            "الـ Prompt يجب أن يحتوي على:\n"
-            "- تحديد دور النموذج.\n"
-            "- المهمة المطلوبة بالتفصيل.\n"
-            "- التنسيق المطلوب.\n"
-            "- القيود (إن وجدت).\n"
-            "اكتبه باللغة العربية الفصحى أو الإنجليزية حسب الحاجة، مع شرح بسيط عن كيفية استخدامه. ⚠️ ممنوع الماركداون."
-        )
-        reply = ai_chat(system_prompt, text, temp=0.4)
-        bot.reply_to(msg, reply)
-
-    elif state == "fetch":
-        if not text.startswith("http"):
-            bot.reply_to(msg, "⚠️ أرسل رابط مستودع GitHub (مثل https://github.com/user/repo).")
-            return
-        zip_url = text.rstrip('/') + "/archive/refs/heads/main.zip"
-        bot.reply_to(msg, f"📦 رابط تحميل المستودع بصيغة ZIP:\n{zip_url}\n\n(إذا كان الفرع الرئيسي اسمه main)")
-
-    else:  # chat (الحالة الافتراضية)
-        if not text:
-            bot.reply_to(msg, "⚠️ لم أستطع فهم الرسالة.")
-            return
-        _add_mem(uid, "user", text)
-        history = _get_mem(uid)
-        conversation = [{"role": "system", "content": "أنت مساعد ذكي ومبرمج عراقي خبير. أجب بدقة وبلهجة عراقية لطيفة، مع أمثلة عملية إذا أمكن."}]
-        conversation.extend(history)
-        try:
-            response = groq_client.chat.completions.create(
-                model=SELECTED_MODEL_NAME,
-                messages=conversation,
-                temperature=0.7,
-                max_tokens=2500
+    @bot.message_handler(commands=["status", "fetch", "sendnews", "sendtools",
+                                   "senddeals", "sendpapers", "sendmodels"])
+    def fast_commands(msg):
+        cmd = msg.text.split("@")[0].replace("/", "").split()[0]
+        if cmd == "status":
+            bot.reply_to(
+                msg,
+                "✅ حالة البوت: شغال ومستقر\n"
+                f"🧠 محركات الذكاء: {', '.join(LLM.models[:3])}\n"
+                "🗄️ قاعدة البيانات: SQLite نشطة\n"
+                "⏰ المهام المجدولة تشتغل بالخلفية.",
             )
-            reply = response.choices[0].message.content.strip()
+        elif cmd == "fetch":
+            bot.reply_to(msg, "📦 أرسل رابط مستودع GitHub لسحبه (مثال: https://github.com/user/repo).")
+        else:
+            jobs = {
+                "sendnews": ("⏳ جاري جمع الأخبار...", publish_news),
+                "sendtools": ("⏳ جاري فحص GitHub...", publish_github_tools),
+                "senddeals": ("⏳ جاري مسح العروض...", publish_deals),
+                "sendpapers": ("⏳ جاري جلب أبحاث ArXiv...", publish_arxiv),
+                "sendmodels": ("⏳ جاري فحص النماذج الرائجة...", publish_trending_models),
+            }
+            wait_text, fn = jobs[cmd]
+            bot.reply_to(msg, wait_text)
+            try:
+                bot.reply_to(msg, fn())
+            except Exception as exc:
+                log.exception("On-demand job %s failed", cmd)
+                bot.reply_to(msg, f"❌ صار خطأ: {exc}")
+
+    @bot.message_handler(commands=["start", "chat", "dl", "build", "prompt", "library"])
+    def cmd_handler(msg):
+        uid = msg.from_user.id
+        cmd = msg.text.split("@")[0].replace("/", "").split()[0]
+        USER_STATE[uid] = cmd
+        if cmd == "start":
+            USER_STATE[uid] = "chat"
+            bot.reply_to(msg, "🚀 أهلاً بك! النظام شغال ومستعد. استخدم القائمة (Menu) لاختيار الأداة.")
+        elif cmd == "chat":
+            USER_STATE[uid] = "chat"
+            bot.reply_to(msg, "💬 وضع الدردشة الذكية فعّال. اسألني أي شي أو دزلي بصمة صوت.")
+        elif cmd == "dl":
+            bot.reply_to(msg, "📥 وضع التحميل فعّال. دزلي رابط (يوتيوب أو غيره). للإلغاء اضغط /chat.")
+        elif cmd == "build":
+            bot.reply_to(msg, "🏗️ وضع هندسة المشاريع: اكتبلي فكرتك وراح انطيك التقنيات وخطة عمل وطرق ربح.")
+        elif cmd == "prompt":
+            bot.reply_to(msg, "🎯 وضع مهندس الأوامر: أرسل فكرتك وراح احولها لـ Prompt احترافي.")
+        elif cmd == "library":
+            USER_STATE[uid] = "chat"
+            saved = USER_LIBRARY.get(uid, [])
+            bot.reply_to(msg, "🔖 مكتبتك:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
+
+    @bot.message_handler(
+        func=lambda m: bool(m.text) and "github.com" in m.text and not m.text.startswith("/")
+    )
+    def github_link(msg):
+        wait = bot.reply_to(msg, "⏳ جاري سحب أكواد المستودع...")
+        try:
+            m = re.search(r"github\.com/([\w-]+/[\w.-]+)", msg.text.strip())
+            if not m:
+                bot.edit_message_text("❌ رابط GitHub غير صحيح.", msg.chat.id, wait.message_id)
+                return
+            repo = m.group(1).rstrip("/")
+            resp = requests.get(f"https://gitingest.com/raw/{repo}",
+                                headers={"User-Agent": "Mozilla/5.0"}, timeout=60)
+            if resp.status_code == 200 and resp.content:
+                stream = io.BytesIO(resp.content)
+                stream.name = f"{repo.replace('/', '_')}_source.txt"
+                bot.send_document(msg.chat.id, stream, caption="✅ اكتمل السحب! تفضل المشروع.")
+                bot.delete_message(msg.chat.id, wait.message_id)
+            else:
+                bot.edit_message_text("❌ ما كدرت اسحب المستودع (خاص أو كبير جداً).",
+                                      msg.chat.id, wait.message_id)
+        except Exception:
+            log.exception("GitHub fetch failed")
+            bot.edit_message_text("❌ صار خطأ أثناء السحب.", msg.chat.id, wait.message_id)
+
+    @bot.message_handler(content_types=["document"])
+    def handle_document(msg):
+        bot.reply_to(msg, "⏳ جاري قراءة الملف بعمق...")
+        try:
+            info = bot.get_file(msg.document.file_id)
+            blob = bot.download_file(info.file_path)
+            if msg.document.file_name.endswith(".pdf") and PyPDF2:
+                pdf = PyPDF2.PdfReader(io.BytesIO(blob))
+                text = " ".join(p.extract_text() or "" for p in pdf.pages)
+            else:
+                text = blob.decode("utf-8", errors="ignore")
+            sys_prompt = (
+                "أنت باحث ذكي عراقي. اقرأ المستند واستخرج: 1) الخلاصة المفيدة، "
+                "2) النقاط القابلة للتطبيق العملي. " + _IRAQI_STYLE
+            )
+            bot.reply_to(msg, LLM.chat(sys_prompt, text[:15000]))
+        except Exception:
+            log.exception("Document handling failed")
+            bot.reply_to(msg, "⚠️ مشكلة بقراءة الملف.")
+
+    @bot.message_handler(content_types=["text", "voice"])
+    def orchestrator(msg):
+        if msg.content_type == "text" and msg.text.startswith("/"):
+            return
+        uid = msg.from_user.id
+        state = USER_STATE.get(uid, "chat")
+        try:
+            bot.send_chat_action(msg.chat.id, "typing")
+        except Exception:
+            pass
+
+        # Resolve input text (transcribe voice if needed).
+        if msg.content_type == "voice":
+            bot.reply_to(msg, "🎙️ جاري تحويل الصوت إلى نص...")
+            info = bot.get_file(msg.voice.file_id)
+            blob = bot.download_file(info.file_path)
+            text = LLM.transcribe(blob)
+            if not text:
+                bot.reply_to(msg, "⚠️ فشل تحويل الصوت لنص.")
+                return
+            bot.reply_to(msg, f"📝 سمعتك تكول:\n{text}\n\n⏳ جاري التنفيذ...")
+        else:
+            text = msg.text.strip()
+        if not text:
+            bot.reply_to(msg, "⚠️ ما كدرت افهم الرسالة.")
+            return
+
+        # Mode dispatch.
+        if state == "dl":
+            if not text.startswith("http"):
+                bot.reply_to(msg, "⚠️ هذا مو رابط. دزلي رابط شغال أو اضغط /chat للإلغاء.")
+                return
+            bot.reply_to(msg, "⏳ جاري التحميل بوضع تخطي الحظر...")
+            try:
+                if is_youtube_url(text):
+                    path = download_youtube_audio(text)
+                    with open(path, "rb") as f:
+                        bot.send_audio(CHAT_ID, f, caption="✅ تم تحميل الصوت.")
+                    os.remove(path)
+                    bot.reply_to(msg, "✅ تم الرفع لقناتك.")
+                elif UniversalDownloader:
+                    res = UniversalDownloader().download_media(text)
+                    if res.get("type") == "direct":
+                        with open(res["path"], "rb") as f:
+                            bot.send_document(CHAT_ID, f, caption=f"✅ {res.get('title','')}")
+                        os.remove(res["path"])
+                    elif res.get("type") == "link":
+                        bot.send_message(CHAT_ID, f"📦 ملف ضخم:\n{res.get('title','')}\n🔗 {res.get('url','')}")
+                    bot.reply_to(msg, "✅ تم الرفع لقناتك.")
+                else:
+                    bot.reply_to(msg, "⚠️ تحميل الروابط العامة غير مفعّل (downloader غير موجود). اليوتيوب يشتغل عادي.")
+            except Exception as exc:
+                bot.reply_to(msg, f"❌ فشل التحميل: {exc}")
+
+        elif state == "build":
+            sys_prompt = (
+                "أنت مهندس برمجيات ومستشار تقني عراقي. للفكرة المرسلة قدّم: "
+                "1) تلخيص بجملتين، 2) التقنيات المقترحة وسببها، 3) خطة عمل خطوة بخطوة، "
+                "4) طرق الربح. " + _IRAQI_STYLE
+            )
+            bot.reply_to(msg, LLM.chat(sys_prompt, text, temperature=0.5))
+
+        elif state == "prompt":
+            sys_prompt = (
+                "أنت مهندس Prompts محترف. حوّل فكرة المستخدم إلى Prompt دقيق يحتوي: "
+                "دور النموذج، المهمة بالتفصيل، التنسيق المطلوب، والقيود. اكتب الـ Prompt "
+                "بالإنكليزية، وأضف شرح بسيط بالعربي عن طريقة استخدامه."
+            )
+            bot.reply_to(msg, LLM.chat(sys_prompt, text, temperature=0.4))
+
+        elif state == "fetch":
+            if not text.startswith("http"):
+                bot.reply_to(msg, "⚠️ أرسل رابط مستودع GitHub.")
+                return
+            zip_url = text.rstrip("/") + "/archive/refs/heads/main.zip"
+            bot.reply_to(msg, f"📦 رابط تحميل ZIP:\n{zip_url}\n(إذا كان الفرع الرئيسي اسمه main)")
+
+        else:  # chat (default)
+            _add_mem(uid, "user", text)
+            messages = [{"role": "system", "content":
+                         "أنت مساعد ذكي ومبرمج عراقي خبير. أجب بدقة وبلهجة عراقية لطيفة مع أمثلة عملية إذا أمكن."}]
+            messages.extend(_get_mem(uid))
+            reply = LLM.chat_history(messages, temperature=0.7)
             _add_mem(uid, "assistant", reply)
             bot.reply_to(msg, reply)
-        except Exception as e:
-            bot.reply_to(msg, f"⚠️ خطأ في المحادثة: {str(e)}")
 
-# ─────────────── المشغّل اليومي ───────────────
-scheduler = BackgroundScheduler()
-scheduler.add_job(daily_channel_publisher, 'cron', hour=9, minute=0)
-scheduler.add_job(deals_hunter_publisher, 'cron', hour=12, minute=0)
-scheduler.start()
 
-if __name__ == '__main__':
-    setup_menu()
-    log.info("🚀 AI OS starting with Long Polling...")
+# ════════════════════════════════════════════════════════════════════════
+# 9. BOOTSTRAP
+# ════════════════════════════════════════════════════════════════════════
+
+def build_scheduler() -> BackgroundScheduler:
+    """Register all cron jobs (staggered to avoid LLM/API bursts)."""
+    sched = BackgroundScheduler(timezone="UTC")
+    sched.add_job(publish_news, "cron", hour=9, minute=0, id="news")
+    sched.add_job(publish_github_tools, "cron", hour=10, minute=0, id="tools")
+    sched.add_job(publish_arxiv, "cron", hour=11, minute=0, id="arxiv")
+    sched.add_job(publish_deals, "cron", hour=12, minute=0, id="deals")
+    sched.add_job(publish_trending_models, "cron", hour=13, minute=0, id="models")
+    return sched
+
+
+def main() -> None:
+    global DB, LLM, BOT
+
+    if not TELEGRAM_TOKEN or not GROQ_API_KEY:
+        log.critical("النظام متوقف: TELEGRAM_TOKEN أو GROQ_API_KEY مفقود.")
+        sys.exit(1)
+
+    DB = Database(DB_PATH)
+    LLM = LLMOrchestrator(GROQ_API_KEY)
+    BOT = telebot.TeleBot(TELEGRAM_TOKEN)
+
+    register_handlers(BOT)
+    setup_menu(BOT)
+
+    scheduler = build_scheduler()
+    scheduler.start()
+    log.info("Scheduler started with %d jobs", len(scheduler.get_jobs()))
+
+    log.info("🚀 AI OS starting (long polling)...")
     while True:
         try:
-            bot.infinity_polling(timeout=10, long_polling_timeout=5)
-        except Exception as e:
-            log.error(f"Polling crashed: {e}")
+            BOT.infinity_polling(timeout=20, long_polling_timeout=10)
+        except Exception as exc:
+            log.error("Polling crashed: %s — restarting in 5s", exc)
             time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
