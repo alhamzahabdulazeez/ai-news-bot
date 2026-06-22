@@ -1,6 +1,5 @@
-// app.py (Part 1/6)
-"""
-Telegram AI OS — Refactored monolith.
+﻿"""
+Telegram AI OS â€” Refactored monolith.
 
 Single-file architecture, organised into clearly separated layers:
     1. CONFIG / ENV
@@ -41,7 +40,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from groq import Groq
 from telebot.types import BotCommand
 
-# Optional 3rd-party modules — degrade gracefully if absent.
+# Optional 3rd-party modules â€” degrade gracefully if absent.
 try:
     from downloader import UniversalDownloader
 except Exception:  # pragma: no cover - optional dependency
@@ -63,9 +62,9 @@ except ImportError:  # pragma: no cover
     PyPDF2 = None
 
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 1. CONFIG / ENV
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 logging.basicConfig(
     level=logging.INFO,
@@ -145,11 +144,10 @@ USER_LIBRARY: dict[int, list[str]] = {}
 DB: "Database"
 LLM: "LLMOrchestrator"
 BOT: telebot.TeleBot
-// app.py (Part 2/6)
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 2. DATABASE LAYER  (thread-safe SQLite)
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 class Database:
     """Thread-safe SQLite wrapper guaranteeing idempotent broadcasts.
@@ -165,7 +163,15 @@ class Database:
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._init_schema()
-        log.info("SQLite ready at %s", path)
+        counts = self.stats()
+        log.info(
+            "SQLite ready at %s â€” news:%d  github:%d  arxiv:%d  models:%d",
+            path,
+            counts["published_news_hashes"],
+            counts["notified_github_tools"],
+            counts["notified_arxiv"],
+            counts["notified_models"],
+        )
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -268,11 +274,24 @@ class Database:
                 (model_id, self._now()),
             )
             self._conn.commit()
-// app.py (Part 3/6)
 
-# ════════════════════════════════════════════════════════════════════════
+    def stats(self) -> dict:
+        """Return row counts for all dedup tables (for diagnostics)."""
+        tables = [
+            "published_news_hashes",
+            "notified_github_tools",
+            "notified_arxiv",
+            "notified_models",
+        ]
+        with self._lock:
+            return {
+                t: self._conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                for t in tables
+            }
+
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 3. LLM ORCHESTRATOR  (Groq + multi-model failover)
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 class LLMOrchestrator:
     """Groq client with ordered model failover and Whisper transcription."""
@@ -311,12 +330,12 @@ class LLMOrchestrator:
                     max_tokens=max_tokens,
                 )
                 return resp.choices[0].message.content.strip()
-            except Exception as exc:  # rate limit, 5xx, decommissioned model…
+            except Exception as exc:  # rate limit, 5xx, decommissioned modelâ€¦
                 last_err = exc
                 log.warning("Model %s failed (%s); failing over", model, exc)
                 continue
         log.error("All models exhausted: %s", last_err)
-        return "⚠️ كل محركات الذكاء مشغولة هسه. جرب بعد دقيقة لو سمحت."
+        return "âš ï¸ ÙƒÙ„ Ù…Ø­Ø±ÙƒØ§Øª Ø§Ù„Ø°ÙƒØ§Ø¡ Ù…Ø´ØºÙˆÙ„Ø© Ù‡Ø³Ù‡. Ø¬Ø±Ø¨ Ø¨Ø¹Ø¯ Ø¯Ù‚ÙŠÙ‚Ø© Ù„Ùˆ Ø³Ù…Ø­Øª."
 
     def chat_history(self, messages: list[dict], temperature: float = 0.7,
                      max_tokens: int = 2500) -> str:
@@ -333,7 +352,7 @@ class LLMOrchestrator:
                 log.warning("Model %s failed (%s); failing over", model, exc)
                 continue
         log.error("All models exhausted: %s", last_err)
-        return "⚠️ صار خطأ بالمحادثة. جرب مرة لخ."
+        return "âš ï¸ ØµØ§Ø± Ø®Ø·Ø£ Ø¨Ø§Ù„Ù…Ø­Ø§Ø¯Ø«Ø©. Ø¬Ø±Ø¨ Ù…Ø±Ø© Ù„Ø®."
 
     def transcribe(self, audio_bytes: bytes) -> Optional[str]:
         try:
@@ -348,9 +367,9 @@ class LLMOrchestrator:
             return None
 
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 4. SOURCES / SCRAPERS
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
@@ -517,7 +536,6 @@ def fetch_reddit_posts(subreddit: str, limit: int = 25, max_retries: int = 4) ->
             delay *= 2
     log.error("Reddit fetch for r/%s exhausted retries", subreddit)
     return []
-// app.py (Part 4/6)
 
 def search_reddit(query: str, limit: int = 15, max_retries: int = 3) -> list[dict]:
     """Query Reddit's search JSON endpoint (last week), with UA rotation and
@@ -643,14 +661,14 @@ def fetch_breaking_items() -> list[dict]:
         if matches_breaking(a["title"], a["summary"]):
             items.append({
                 "title": a["title"], "url": a["link"],
-                "summary": a["summary"], "source": f"RSS · {a['source']}",
+                "summary": a["summary"], "source": f"RSS Â· {a['source']}",
             })
 
     # GitHub niche search (already topical; no extra keyword filter needed).
     for r in search_github_breaking():
         items.append({
             "title": r["full_name"], "url": r["url"],
-            "summary": f"{r['description']} | ⭐ {r['stars']} | {r['language']}",
+            "summary": f"{r['description']} | â­ {r['stars']} | {r['language']}",
             "source": "GitHub",
         })
 
@@ -665,65 +683,64 @@ def fetch_breaking_items() -> list[dict]:
                 items.append({
                     "title": title, "url": url,
                     "summary": (p.get("selftext", "") or "")[:300],
-                    "source": f"Reddit · r/{p.get('subreddit', '')}",
+                    "source": f"Reddit Â· r/{p.get('subreddit', '')}",
                 })
     return items
-// app.py (Part 5/6)
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 5. LOCALIZATION PROMPTS  (Iraqi Arabic)
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 # Shared style guard appended to every broadcast prompt.
 _IRAQI_STYLE = (
-    "اكتب باللهجة العراقية التقنية الحماسية. خلي المصطلحات التقنية بالإنكليزية "
-    "(AI, Machine Learning, GitHub, API...). استخدم رموز تعبيرية مناسبة. "
-    "⚠️ ممنوع استخدام علامات الماركداون (نجوم * أو شارحات #)."
+    "Ø§ÙƒØªØ¨ Ø¨Ø§Ù„Ù„Ù‡Ø¬Ø© Ø§Ù„Ø¹Ø±Ø§Ù‚ÙŠØ© Ø§Ù„ØªÙ‚Ù†ÙŠØ© Ø§Ù„Ø­Ù…Ø§Ø³ÙŠØ©. Ø®Ù„ÙŠ Ø§Ù„Ù…ØµØ·Ù„Ø­Ø§Øª Ø§Ù„ØªÙ‚Ù†ÙŠØ© Ø¨Ø§Ù„Ø¥Ù†ÙƒÙ„ÙŠØ²ÙŠØ© "
+    "(AI, Machine Learning, GitHub, API...). Ø§Ø³ØªØ®Ø¯Ù… Ø±Ù…ÙˆØ² ØªØ¹Ø¨ÙŠØ±ÙŠØ© Ù…Ù†Ø§Ø³Ø¨Ø©. "
+    "âš ï¸ Ù…Ù…Ù†ÙˆØ¹ Ø§Ø³ØªØ®Ø¯Ø§Ù… Ø¹Ù„Ø§Ù…Ø§Øª Ø§Ù„Ù…Ø§Ø±ÙƒØ¯Ø§ÙˆÙ† (Ù†Ø¬ÙˆÙ… * Ø£Ùˆ Ø´Ø§Ø±Ø­Ø§Øª #)."
 )
 
 NEWS_PROMPT = (
-    "أنت محرر أخبار ذكاء اصطناعي عراقي محترف. استلمت مجموعة مقالات اليوم. "
-    "اكتب 'نشرة أخبار AI يومية' مشوقة تستعرض أهم العناوين، كل خبر بجملتين أو ثلاث "
-    "مع ذكر المصدر والرابط. " + _IRAQI_STYLE
+    "Ø£Ù†Øª Ù…Ø­Ø±Ø± Ø£Ø®Ø¨Ø§Ø± Ø°ÙƒØ§Ø¡ Ø§ØµØ·Ù†Ø§Ø¹ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ Ù…Ø­ØªØ±Ù. Ø§Ø³ØªÙ„Ù…Øª Ù…Ø¬Ù…ÙˆØ¹Ø© Ù…Ù‚Ø§Ù„Ø§Øª Ø§Ù„ÙŠÙˆÙ…. "
+    "Ø§ÙƒØªØ¨ 'Ù†Ø´Ø±Ø© Ø£Ø®Ø¨Ø§Ø± AI ÙŠÙˆÙ…ÙŠØ©' Ù…Ø´ÙˆÙ‚Ø© ØªØ³ØªØ¹Ø±Ø¶ Ø£Ù‡Ù… Ø§Ù„Ø¹Ù†Ø§ÙˆÙŠÙ†ØŒ ÙƒÙ„ Ø®Ø¨Ø± Ø¨Ø¬Ù…Ù„ØªÙŠÙ† Ø£Ùˆ Ø«Ù„Ø§Ø« "
+    "Ù…Ø¹ Ø°ÙƒØ± Ø§Ù„Ù…ØµØ¯Ø± ÙˆØ§Ù„Ø±Ø§Ø¨Ø·. " + _IRAQI_STYLE
 )
 
 GITHUB_PROMPT = (
-    "أنت مبرمج ومستشار أدوات ذكاء اصطناعي عراقي. استلمت قائمة أدوات GitHub جديدة "
-    "مع وصفها و README. اشرح لكل أداة فائدتها العملية (use-case) باختصار، واذكر "
-    "النجوم واللغة والرابط. " + _IRAQI_STYLE
+    "Ø£Ù†Øª Ù…Ø¨Ø±Ù…Ø¬ ÙˆÙ…Ø³ØªØ´Ø§Ø± Ø£Ø¯ÙˆØ§Øª Ø°ÙƒØ§Ø¡ Ø§ØµØ·Ù†Ø§Ø¹ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ. Ø§Ø³ØªÙ„Ù…Øª Ù‚Ø§Ø¦Ù…Ø© Ø£Ø¯ÙˆØ§Øª GitHub Ø¬Ø¯ÙŠØ¯Ø© "
+    "Ù…Ø¹ ÙˆØµÙÙ‡Ø§ Ùˆ README. Ø§Ø´Ø±Ø­ Ù„ÙƒÙ„ Ø£Ø¯Ø§Ø© ÙØ§Ø¦Ø¯ØªÙ‡Ø§ Ø§Ù„Ø¹Ù…Ù„ÙŠØ© (use-case) Ø¨Ø§Ø®ØªØµØ§Ø±ØŒ ÙˆØ§Ø°ÙƒØ± "
+    "Ø§Ù„Ù†Ø¬ÙˆÙ… ÙˆØ§Ù„Ù„ØºØ© ÙˆØ§Ù„Ø±Ø§Ø¨Ø·. " + _IRAQI_STYLE
 )
 
 DEALS_PROMPT = (
-    "أنت صياد صفقات عراقي متشدد. استلمت قائمة منشورات. مهمتك استخراج أدوات/خدمات "
-    "(ذكاء اصطناعي AI) المجانية بالكامل 100% فقط. تجاهل: التخفيضات والخصومات، "
-    "النقاشات والأخبار والمقالات، الكورسات والفيديوهات، وأي شي مو AI. "
-    "إذا ما لكيت أي أداة AI مجانية بالكامل، رد بكلمة 'NULL' فقط وبدون أي شي ثاني. "
-    "إذا لكيت، اكتب تنبيه لكل أداة يحتوي: الاسم، شرح مبسط للفائدة، والرابط. " + _IRAQI_STYLE
+    "Ø£Ù†Øª ØµÙŠØ§Ø¯ ØµÙÙ‚Ø§Øª Ø¹Ø±Ø§Ù‚ÙŠ Ù…ØªØ´Ø¯Ø¯. Ø§Ø³ØªÙ„Ù…Øª Ù‚Ø§Ø¦Ù…Ø© Ù…Ù†Ø´ÙˆØ±Ø§Øª. Ù…Ù‡Ù…ØªÙƒ Ø§Ø³ØªØ®Ø±Ø§Ø¬ Ø£Ø¯ÙˆØ§Øª/Ø®Ø¯Ù…Ø§Øª "
+    "(Ø°ÙƒØ§Ø¡ Ø§ØµØ·Ù†Ø§Ø¹ÙŠ AI) Ø§Ù„Ù…Ø¬Ø§Ù†ÙŠØ© Ø¨Ø§Ù„ÙƒØ§Ù…Ù„ 100% ÙÙ‚Ø·. ØªØ¬Ø§Ù‡Ù„: Ø§Ù„ØªØ®ÙÙŠØ¶Ø§Øª ÙˆØ§Ù„Ø®ØµÙˆÙ…Ø§ØªØŒ "
+    "Ø§Ù„Ù†Ù‚Ø§Ø´Ø§Øª ÙˆØ§Ù„Ø£Ø®Ø¨Ø§Ø± ÙˆØ§Ù„Ù…Ù‚Ø§Ù„Ø§ØªØŒ Ø§Ù„ÙƒÙˆØ±Ø³Ø§Øª ÙˆØ§Ù„ÙÙŠØ¯ÙŠÙˆÙ‡Ø§ØªØŒ ÙˆØ£ÙŠ Ø´ÙŠ Ù…Ùˆ AI. "
+    "Ø¥Ø°Ø§ Ù…Ø§ Ù„ÙƒÙŠØª Ø£ÙŠ Ø£Ø¯Ø§Ø© AI Ù…Ø¬Ø§Ù†ÙŠØ© Ø¨Ø§Ù„ÙƒØ§Ù…Ù„ØŒ Ø±Ø¯ Ø¨ÙƒÙ„Ù…Ø© 'NULL' ÙÙ‚Ø· ÙˆØ¨Ø¯ÙˆÙ† Ø£ÙŠ Ø´ÙŠ Ø«Ø§Ù†ÙŠ. "
+    "Ø¥Ø°Ø§ Ù„ÙƒÙŠØªØŒ Ø§ÙƒØªØ¨ ØªÙ†Ø¨ÙŠÙ‡ Ù„ÙƒÙ„ Ø£Ø¯Ø§Ø© ÙŠØ­ØªÙˆÙŠ: Ø§Ù„Ø§Ø³Ù…ØŒ Ø´Ø±Ø­ Ù…Ø¨Ø³Ø· Ù„Ù„ÙØ§Ø¦Ø¯Ø©ØŒ ÙˆØ§Ù„Ø±Ø§Ø¨Ø·. " + _IRAQI_STYLE
 )
 
 ARXIV_PROMPT = (
-    "أنت باحث ذكاء اصطناعي عراقي. استلمت ملخصات (abstracts) لأبحاث CS.AI جديدة. "
-    "لخص الفكرة الأساسية والـ breakthrough لكل بحث بجملتين بأسلوب مبسط، واذكر العنوان "
-    "والرابط. " + _IRAQI_STYLE
+    "Ø£Ù†Øª Ø¨Ø§Ø­Ø« Ø°ÙƒØ§Ø¡ Ø§ØµØ·Ù†Ø§Ø¹ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ. Ø§Ø³ØªÙ„Ù…Øª Ù…Ù„Ø®ØµØ§Øª (abstracts) Ù„Ø£Ø¨Ø­Ø§Ø« CS.AI Ø¬Ø¯ÙŠØ¯Ø©. "
+    "Ù„Ø®Øµ Ø§Ù„ÙÙƒØ±Ø© Ø§Ù„Ø£Ø³Ø§Ø³ÙŠØ© ÙˆØ§Ù„Ù€ breakthrough Ù„ÙƒÙ„ Ø¨Ø­Ø« Ø¨Ø¬Ù…Ù„ØªÙŠÙ† Ø¨Ø£Ø³Ù„ÙˆØ¨ Ù…Ø¨Ø³Ø·ØŒ ÙˆØ§Ø°ÙƒØ± Ø§Ù„Ø¹Ù†ÙˆØ§Ù† "
+    "ÙˆØ§Ù„Ø±Ø§Ø¨Ø·. " + _IRAQI_STYLE
 )
 
 MODELS_PROMPT = (
-    "أنت متابع تقني عراقي لنماذج الذكاء الاصطناعي مفتوحة المصدر. استلمت قائمة نماذج "
-    "text-generation رائجة جديدة على HuggingFace. اكتب تنبيه قصير يعرّف بكل نموذج "
-    "(الاسم وشنو يميزه إذا تعرف) ورابطه على https://huggingface.co/. " + _IRAQI_STYLE
+    "Ø£Ù†Øª Ù…ØªØ§Ø¨Ø¹ ØªÙ‚Ù†ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ Ù„Ù†Ù…Ø§Ø°Ø¬ Ø§Ù„Ø°ÙƒØ§Ø¡ Ø§Ù„Ø§ØµØ·Ù†Ø§Ø¹ÙŠ Ù…ÙØªÙˆØ­Ø© Ø§Ù„Ù…ØµØ¯Ø±. Ø§Ø³ØªÙ„Ù…Øª Ù‚Ø§Ø¦Ù…Ø© Ù†Ù…Ø§Ø°Ø¬ "
+    "text-generation Ø±Ø§Ø¦Ø¬Ø© Ø¬Ø¯ÙŠØ¯Ø© Ø¹Ù„Ù‰ HuggingFace. Ø§ÙƒØªØ¨ ØªÙ†Ø¨ÙŠÙ‡ Ù‚ØµÙŠØ± ÙŠØ¹Ø±Ù‘Ù Ø¨ÙƒÙ„ Ù†Ù…ÙˆØ°Ø¬ "
+    "(Ø§Ù„Ø§Ø³Ù… ÙˆØ´Ù†Ùˆ ÙŠÙ…ÙŠØ²Ù‡ Ø¥Ø°Ø§ ØªØ¹Ø±Ù) ÙˆØ±Ø§Ø¨Ø·Ù‡ Ø¹Ù„Ù‰ https://huggingface.co/. " + _IRAQI_STYLE
 )
 
 BREAKING_PROMPT = (
-    "أنت محرر أخبار ذكاء اصطناعي عراقي متخصص فقط بمجالات: Autonomous AI Coding Agents, "
-    "Fully Autonomous Agents, AI Agents, و LLMs. استلمت آخر التطورات بهالنيتشات. اكتب "
-    "'نشرة عاجلة' حماسية ومركزة جداً، كل خبر بجملتين أو ثلاث مع ذكر المصدر والرابط. "
-    "ركّز فقط على الأشياء المهمة فعلاً بهالمجالات وتجاهل أي شي خارجها. " + _IRAQI_STYLE
+    "Ø£Ù†Øª Ù…Ø­Ø±Ø± Ø£Ø®Ø¨Ø§Ø± Ø°ÙƒØ§Ø¡ Ø§ØµØ·Ù†Ø§Ø¹ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ Ù…ØªØ®ØµØµ ÙÙ‚Ø· Ø¨Ù…Ø¬Ø§Ù„Ø§Øª: Autonomous AI Coding Agents, "
+    "Fully Autonomous Agents, AI Agents, Ùˆ LLMs. Ø§Ø³ØªÙ„Ù…Øª Ø¢Ø®Ø± Ø§Ù„ØªØ·ÙˆØ±Ø§Øª Ø¨Ù‡Ø§Ù„Ù†ÙŠØªØ´Ø§Øª. Ø§ÙƒØªØ¨ "
+    "'Ù†Ø´Ø±Ø© Ø¹Ø§Ø¬Ù„Ø©' Ø­Ù…Ø§Ø³ÙŠØ© ÙˆÙ…Ø±ÙƒØ²Ø© Ø¬Ø¯Ø§Ù‹ØŒ ÙƒÙ„ Ø®Ø¨Ø± Ø¨Ø¬Ù…Ù„ØªÙŠÙ† Ø£Ùˆ Ø«Ù„Ø§Ø« Ù…Ø¹ Ø°ÙƒØ± Ø§Ù„Ù…ØµØ¯Ø± ÙˆØ§Ù„Ø±Ø§Ø¨Ø·. "
+    "Ø±ÙƒÙ‘Ø² ÙÙ‚Ø· Ø¹Ù„Ù‰ Ø§Ù„Ø£Ø´ÙŠØ§Ø¡ Ø§Ù„Ù…Ù‡Ù…Ø© ÙØ¹Ù„Ø§Ù‹ Ø¨Ù‡Ø§Ù„Ù…Ø¬Ø§Ù„Ø§Øª ÙˆØªØ¬Ø§Ù‡Ù„ Ø£ÙŠ Ø´ÙŠ Ø®Ø§Ø±Ø¬Ù‡Ø§. " + _IRAQI_STYLE
 )
 
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 6. PUBLISHERS / JOBS
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 def _send_long(chat_id: str, text: str) -> None:
     """Send text to Telegram, chunking on the 4096-char limit."""
@@ -740,7 +757,7 @@ def _send_long(chat_id: str, text: str) -> None:
 def publish_news(limit: int = 8) -> str:
     """Aggregate RSS, dedup via SQLite, translate to Iraqi Arabic, broadcast."""
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     articles = fetch_rss_articles()
     fresh, seen_keys = [], set()
     for a in articles:
@@ -753,51 +770,51 @@ def publish_news(limit: int = 8) -> str:
         a["_key"] = key
         fresh.append(a)
     if not fresh:
-        return "📭 ما كو أخبار AI جديدة اليوم."
+        return "ðŸ“­ Ù…Ø§ ÙƒÙˆ Ø£Ø®Ø¨Ø§Ø± AI Ø¬Ø¯ÙŠØ¯Ø© Ø§Ù„ÙŠÙˆÙ…."
     batch = fresh[:limit]
 
     block = "\n\n".join(
-        f"العنوان: {a['title']}\nالمصدر: {a['source']}\n"
-        f"الملخص: {a['summary']}\nالرابط: {a['link']}"
+        f"Ø§Ù„Ø¹Ù†ÙˆØ§Ù†: {a['title']}\nØ§Ù„Ù…ØµØ¯Ø±: {a['source']}\n"
+        f"Ø§Ù„Ù…Ù„Ø®Øµ: {a['summary']}\nØ§Ù„Ø±Ø§Ø¨Ø·: {a['link']}"
         for a in batch
     )
     bulletin = LLM.chat(NEWS_PROMPT, block, temperature=0.6)
-    _send_long(CHAT_ID, "📰 نشرة أخبار الذكاء الاصطناعي\n\n" + bulletin)
+    _send_long(CHAT_ID, "ðŸ“° Ù†Ø´Ø±Ø© Ø£Ø®Ø¨Ø§Ø± Ø§Ù„Ø°ÙƒØ§Ø¡ Ø§Ù„Ø§ØµØ·Ù†Ø§Ø¹ÙŠ\n\n" + bulletin)
 
     for a in batch:
         DB.news_mark(a["_key"], normalize_url(a["link"]), a["title"])
-    return f"✅ تم نشر {len(batch)} خبر جديد."
+    return f"âœ… ØªÙ… Ù†Ø´Ø± {len(batch)} Ø®Ø¨Ø± Ø¬Ø¯ÙŠØ¯."
 
 
 def publish_github_tools(limit: int = 5) -> str:
     """Find new AI repos, ingest READMEs, localize, broadcast."""
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     repos = search_recent_github_tools()
     fresh = [r for r in repos if DB.repo_is_new(r["id"])][:limit]
     if not fresh:
-        return "📭 ما كو أدوات GitHub جديدة."
+        return "ðŸ“­ Ù…Ø§ ÙƒÙˆ Ø£Ø¯ÙˆØ§Øª GitHub Ø¬Ø¯ÙŠØ¯Ø©."
 
     blocks = []
     for r in fresh:
         readme = fetch_github_readme(r["full_name"])
         blocks.append(
-            f"الاسم: {r['full_name']}\nالوصف: {r['description']}\n"
-            f"⭐ {r['stars']} | اللغة: {r['language']}\nالرابط: {r['url']}\n"
-            f"README: {readme[:800] or 'غير متوفر'}"
+            f"Ø§Ù„Ø§Ø³Ù…: {r['full_name']}\nØ§Ù„ÙˆØµÙ: {r['description']}\n"
+            f"â­ {r['stars']} | Ø§Ù„Ù„ØºØ©: {r['language']}\nØ§Ù„Ø±Ø§Ø¨Ø·: {r['url']}\n"
+            f"README: {readme[:800] or 'ØºÙŠØ± Ù…ØªÙˆÙØ±'}"
         )
     localized = LLM.chat(GITHUB_PROMPT, "\n\n---\n\n".join(blocks), temperature=0.5)
-    _send_long(CHAT_ID, "🛠️ أدوات GitHub جديدة\n\n" + localized)
+    _send_long(CHAT_ID, "ðŸ› ï¸ Ø£Ø¯ÙˆØ§Øª GitHub Ø¬Ø¯ÙŠØ¯Ø©\n\n" + localized)
 
     for r in fresh:
         DB.repo_mark(r["id"], r["full_name"])
-    return f"✅ تم نشر {len(fresh)} أداة جديدة."
+    return f"âœ… ØªÙ… Ù†Ø´Ø± {len(fresh)} Ø£Ø¯Ø§Ø© Ø¬Ø¯ÙŠØ¯Ø©."
 
 
 def publish_deals() -> str:
     """Scan subreddits via official JSON, filter free AI tools, broadcast."""
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     random.shuffle(DEAL_SUBREDDITS)
     posts: list[dict] = []
     for sub in DEAL_SUBREDDITS[:3]:
@@ -805,57 +822,57 @@ def publish_deals() -> str:
         if len(posts) >= 40:
             break
     if not posts:
-        return "⚠️ Reddit ما رجّع بيانات (ممكن rate limit أو حظر IP)."
+        return "âš ï¸ Reddit Ù…Ø§ Ø±Ø¬Ù‘Ø¹ Ø¨ÙŠØ§Ù†Ø§Øª (Ù…Ù…ÙƒÙ† rate limit Ø£Ùˆ Ø­Ø¸Ø± IP)."
 
     block = "\n\n".join(
-        f"العنوان: {p.get('title','')}\nالرابط: {p.get('url','')}" for p in posts[:40]
+        f"Ø§Ù„Ø¹Ù†ÙˆØ§Ù†: {p.get('title','')}\nØ§Ù„Ø±Ø§Ø¨Ø·: {p.get('url','')}" for p in posts[:40]
     )
     result = LLM.chat(DEALS_PROMPT, block, temperature=0.0)
     if result.strip().upper().startswith("NULL"):
-        return "⚠️ مسحت Reddit وما لكيت أدوات AI مجانية بالكامل اليوم."
-    _send_long(CHAT_ID, "🎁 عروض AI مجانية 100%\n\n" + result)
-    return "✅ تم نشر عرض/أدوات AI مجانية."
+        return "âš ï¸ Ù…Ø³Ø­Øª Reddit ÙˆÙ…Ø§ Ù„ÙƒÙŠØª Ø£Ø¯ÙˆØ§Øª AI Ù…Ø¬Ø§Ù†ÙŠØ© Ø¨Ø§Ù„ÙƒØ§Ù…Ù„ Ø§Ù„ÙŠÙˆÙ…."
+    _send_long(CHAT_ID, "ðŸŽ Ø¹Ø±ÙˆØ¶ AI Ù…Ø¬Ø§Ù†ÙŠØ© 100%\n\n" + result)
+    return "âœ… ØªÙ… Ù†Ø´Ø± Ø¹Ø±Ø¶/Ø£Ø¯ÙˆØ§Øª AI Ù…Ø¬Ø§Ù†ÙŠØ©."
 
 
 def publish_arxiv(top_n: int = 3) -> str:
     """Summarize the top new ArXiv CS.AI papers in Iraqi Arabic."""
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     papers = fetch_arxiv_papers()
     fresh = [p for p in papers if p["arxiv_id"] and DB.arxiv_is_new(p["arxiv_id"])][:top_n]
     if not fresh:
-        return "📭 ما كو أبحاث ArXiv جديدة."
+        return "ðŸ“­ Ù…Ø§ ÙƒÙˆ Ø£Ø¨Ø­Ø§Ø« ArXiv Ø¬Ø¯ÙŠØ¯Ø©."
 
     block = "\n\n".join(
-        f"العنوان: {p['title']}\nالملخص: {p['abstract']}\nالرابط: {p['link']}"
+        f"Ø§Ù„Ø¹Ù†ÙˆØ§Ù†: {p['title']}\nØ§Ù„Ù…Ù„Ø®Øµ: {p['abstract']}\nØ§Ù„Ø±Ø§Ø¨Ø·: {p['link']}"
         for p in fresh
     )
     summary = LLM.chat(ARXIV_PROMPT, block, temperature=0.4)
-    _send_long(CHAT_ID, "🧪 أحدث أبحاث الذكاء الاصطناعي (ArXiv)\n\n" + summary)
+    _send_long(CHAT_ID, "ðŸ§ª Ø£Ø­Ø¯Ø« Ø£Ø¨Ø­Ø§Ø« Ø§Ù„Ø°ÙƒØ§Ø¡ Ø§Ù„Ø§ØµØ·Ù†Ø§Ø¹ÙŠ (ArXiv)\n\n" + summary)
 
     for p in fresh:
         DB.arxiv_mark(p["arxiv_id"], p["title"])
-    return f"✅ تم نشر {len(fresh)} بحث جديد."
+    return f"âœ… ØªÙ… Ù†Ø´Ø± {len(fresh)} Ø¨Ø­Ø« Ø¬Ø¯ÙŠØ¯."
 
 
 def publish_trending_models(top_n: int = 5) -> str:
     """Notify the channel of newly-trending open-source LLMs."""
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     models = fetch_trending_models()
     fresh = [m for m in models if DB.model_is_new(m["id"])][:top_n]
     if not fresh:
-        return "📭 ما كو نماذج رائجة جديدة."
+        return "ðŸ“­ Ù…Ø§ ÙƒÙˆ Ù†Ù…Ø§Ø°Ø¬ Ø±Ø§Ø¦Ø¬Ø© Ø¬Ø¯ÙŠØ¯Ø©."
 
     block = "\n".join(
-        f"النموذج: {m['id']} | ❤️ {m['likes']} | ⬇️ {m['downloads']}" for m in fresh
+        f"Ø§Ù„Ù†Ù…ÙˆØ°Ø¬: {m['id']} | â¤ï¸ {m['likes']} | â¬‡ï¸ {m['downloads']}" for m in fresh
     )
     note = LLM.chat(MODELS_PROMPT, block, temperature=0.4)
-    _send_long(CHAT_ID, "🤗 نماذج Open-Source رائجة جديدة\n\n" + note)
+    _send_long(CHAT_ID, "ðŸ¤— Ù†Ù…Ø§Ø°Ø¬ Open-Source Ø±Ø§Ø¦Ø¬Ø© Ø¬Ø¯ÙŠØ¯Ø©\n\n" + note)
 
     for m in fresh:
         DB.model_mark(m["id"])
-    return f"✅ تم نشر {len(fresh)} نموذج جديد."
+    return f"âœ… ØªÙ… Ù†Ø´Ø± {len(fresh)} Ù†Ù…ÙˆØ°Ø¬ Ø¬Ø¯ÙŠØ¯."
 
 
 def publish_breaking(limit: int = 10) -> str:
@@ -867,7 +884,7 @@ def publish_breaking(limit: int = 10) -> str:
     the `DB.news_is_new(key)` check below.
     """
     if not CHAT_ID:
-        return "❌ CHAT_ID مفقود."
+        return "âŒ CHAT_ID Ù…ÙÙ‚ÙˆØ¯."
     raw = fetch_breaking_items()
     fresh, seen = [], set()
     for it in raw:
@@ -880,25 +897,24 @@ def publish_breaking(limit: int = 10) -> str:
         it["_key"] = key
         fresh.append(it)
     if not fresh:
-        return "📭 ما كو تطورات عاجلة جديدة بمجالات الـ AI Agents / LLMs هسه."
+        return "ðŸ“­ Ù…Ø§ ÙƒÙˆ ØªØ·ÙˆØ±Ø§Øª Ø¹Ø§Ø¬Ù„Ø© Ø¬Ø¯ÙŠØ¯Ø© Ø¨Ù…Ø¬Ø§Ù„Ø§Øª Ø§Ù„Ù€ AI Agents / LLMs Ù‡Ø³Ù‡."
     batch = fresh[:limit]
 
     block = "\n\n".join(
-        f"العنوان: {it['title']}\nالمصدر: {it['source']}\n"
-        f"التفاصيل: {it['summary']}\nالرابط: {it['url']}"
+        f"Ø§Ù„Ø¹Ù†ÙˆØ§Ù†: {it['title']}\nØ§Ù„Ù…ØµØ¯Ø±: {it['source']}\n"
+        f"Ø§Ù„ØªÙØ§ØµÙŠÙ„: {it['summary']}\nØ§Ù„Ø±Ø§Ø¨Ø·: {it['url']}"
         for it in batch
     )
     bulletin = LLM.chat(BREAKING_PROMPT, block, temperature=0.5)
-    _send_long(CHAT_ID, "🚨 عاجل: أخبار الـ AI Agents والـ LLMs\n\n" + bulletin)
+    _send_long(CHAT_ID, "ðŸš¨ Ø¹Ø§Ø¬Ù„: Ø£Ø®Ø¨Ø§Ø± Ø§Ù„Ù€ AI Agents ÙˆØ§Ù„Ù€ LLMs\n\n" + bulletin)
 
     for it in batch:
         DB.news_mark(it["_key"], normalize_url(it["url"]), it["title"])
-    return f"✅ تم نشر {len(batch)} خبر عاجل."
-// app.py (Part 6/6)
+    return f"âœ… ØªÙ… Ù†Ø´Ø± {len(batch)} Ø®Ø¨Ø± Ø¹Ø§Ø¬Ù„."
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 7. YOUTUBE / MEDIA  (preserved interactive feature, anti-ban chain)
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks", "https://pipedapi.tokhmi.xyz",
@@ -1013,9 +1029,9 @@ def download_youtube_audio(url: str, output_path: str = None) -> str:
     raise RuntimeError(f"All download strategies failed for: {url}")
 
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 8. TELEGRAM HANDLERS
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 def _get_mem(uid: int) -> list[dict]:
     return USER_MEMORY.setdefault(uid, [])
@@ -1031,20 +1047,21 @@ def _add_mem(uid: int, role: str, content: str) -> None:
 def setup_menu(bot: telebot.TeleBot) -> None:
     try:
         bot.set_my_commands([
-            BotCommand("start", "🚀 تشغيل النظام"),
-            BotCommand("status", "📊 حالة السيرفر"),
-            BotCommand("chat", "💬 وضع الدردشة الذكية"),
-            BotCommand("dl", "📥 وضع التحميل"),
-            BotCommand("build", "🏗️ هندسة المشاريع"),
-            BotCommand("prompt", "🎯 مهندس الأوامر"),
-            BotCommand("fetch", "📦 سحب كود مشروع"),
-            BotCommand("library", "🔖 مكتبتي"),
-            BotCommand("sendnews", "📰 نشر أخبار AI"),
-            BotCommand("sendtools", "🛠️ نشر أدوات GitHub"),
-            BotCommand("senddeals", "🎁 صيد عروض مجانية"),
-            BotCommand("sendpapers", "🧪 نشر أبحاث ArXiv"),
-            BotCommand("sendmodels", "🤗 نشر نماذج رائجة"),
-            BotCommand("breaking", "🚨 أخبار AI Agents/LLMs عاجلة"),
+            BotCommand("start", "ðŸš€ ØªØ´ØºÙŠÙ„ Ø§Ù„Ù†Ø¸Ø§Ù…"),
+            BotCommand("status", "ðŸ“Š Ø­Ø§Ù„Ø© Ø§Ù„Ø³ÙŠØ±ÙØ±"),
+            BotCommand("chat", "ðŸ’¬ ÙˆØ¶Ø¹ Ø§Ù„Ø¯Ø±Ø¯Ø´Ø© Ø§Ù„Ø°ÙƒÙŠØ©"),
+            BotCommand("dl", "ðŸ“¥ ÙˆØ¶Ø¹ Ø§Ù„ØªØ­Ù…ÙŠÙ„"),
+            BotCommand("build", "ðŸ—ï¸ Ù‡Ù†Ø¯Ø³Ø© Ø§Ù„Ù…Ø´Ø§Ø±ÙŠØ¹"),
+            BotCommand("prompt", "ðŸŽ¯ Ù…Ù‡Ù†Ø¯Ø³ Ø§Ù„Ø£ÙˆØ§Ù…Ø±"),
+            BotCommand("fetch", "ðŸ“¦ Ø³Ø­Ø¨ ÙƒÙˆØ¯ Ù…Ø´Ø±ÙˆØ¹"),
+            BotCommand("library", "ðŸ”– Ù…ÙƒØªØ¨ØªÙŠ"),
+            BotCommand("sendnews", "ðŸ“° Ù†Ø´Ø± Ø£Ø®Ø¨Ø§Ø± AI"),
+            BotCommand("sendtools", "ðŸ› ï¸ Ù†Ø´Ø± Ø£Ø¯ÙˆØ§Øª GitHub"),
+            BotCommand("senddeals", "ðŸŽ ØµÙŠØ¯ Ø¹Ø±ÙˆØ¶ Ù…Ø¬Ø§Ù†ÙŠØ©"),
+            BotCommand("sendpapers", "ðŸ§ª Ù†Ø´Ø± Ø£Ø¨Ø­Ø§Ø« ArXiv"),
+            BotCommand("sendmodels", "ðŸ¤— Ù†Ø´Ø± Ù†Ù…Ø§Ø°Ø¬ Ø±Ø§Ø¦Ø¬Ø©"),
+            BotCommand("breaking", "ðŸš¨ Ø£Ø®Ø¨Ø§Ø± AI Agents/LLMs Ø¹Ø§Ø¬Ù„Ø©"),
+            BotCommand("dbstats", "ðŸ“Š Ø¥Ø­ØµØ§Ø¦ÙŠØ§Øª Ù‚Ø§Ø¹Ø¯Ø© Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª"),
         ])
     except Exception:
         log.warning("Could not set Telegram command menu")
@@ -1054,27 +1071,38 @@ def register_handlers(bot: telebot.TeleBot) -> None:
     """Attach all command + message handlers to the bot instance."""
 
     @bot.message_handler(commands=["status", "fetch", "sendnews", "sendtools",
-                                   "senddeals", "sendpapers", "sendmodels", "breaking"])
+                                   "senddeals", "sendpapers", "sendmodels", "breaking", "dbstats"])
     def fast_commands(msg):
         cmd = msg.text.split("@")[0].replace("/", "").split()[0]
         if cmd == "status":
             bot.reply_to(
                 msg,
-                "✅ حالة البوت: شغال ومستقر\n"
-                f"🧠 محركات الذكاء: {', '.join(LLM.models[:3])}\n"
-                "🗄️ قاعدة البيانات: SQLite نشطة\n"
-                "⏰ المهام المجدولة تشتغل بالخلفية.",
+                "âœ… Ø­Ø§Ù„Ø© Ø§Ù„Ø¨ÙˆØª: Ø´ØºØ§Ù„ ÙˆÙ…Ø³ØªÙ‚Ø±\n"
+                f"ðŸ§  Ù…Ø­Ø±ÙƒØ§Øª Ø§Ù„Ø°ÙƒØ§Ø¡: {', '.join(LLM.models[:3])}\n"
+                "ðŸ—„ï¸ Ù‚Ø§Ø¹Ø¯Ø© Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª: SQLite Ù†Ø´Ø·Ø©\n"
+                "â° Ø§Ù„Ù…Ù‡Ø§Ù… Ø§Ù„Ù…Ø¬Ø¯ÙˆÙ„Ø© ØªØ´ØªØºÙ„ Ø¨Ø§Ù„Ø®Ù„ÙÙŠØ©.",
             )
         elif cmd == "fetch":
-            bot.reply_to(msg, "📦 أرسل رابط مستودع GitHub لسحبه (مثال: https://github.com/user/repo).")
+            bot.reply_to(msg, "ðŸ“¦ Ø£Ø±Ø³Ù„ Ø±Ø§Ø¨Ø· Ù…Ø³ØªÙˆØ¯Ø¹ GitHub Ù„Ø³Ø­Ø¨Ù‡ (Ù…Ø«Ø§Ù„: https://github.com/user/repo).")
+        elif cmd == "dbstats":
+            counts = DB.stats()
+            bot.reply_to(
+                msg,
+                f"ðŸ“Š Ø¥Ø­ØµØ§Ø¦ÙŠØ§Øª Ù‚Ø§Ø¹Ø¯Ø© Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª:\n"
+                f"ðŸ—ž Ø£Ø®Ø¨Ø§Ø± Ù…ÙØ±Ø³Ù„Ø©: {counts['published_news_hashes']}\n"
+                f"ðŸ›  Ø£Ø¯ÙˆØ§Øª GitHub: {counts['notified_github_tools']}\n"
+                f"ðŸ§ª Ø£Ø¨Ø­Ø§Ø« ArXiv: {counts['notified_arxiv']}\n"
+                f"ðŸ¤— Ù†Ù…Ø§Ø°Ø¬ HF: {counts['notified_models']}\n"
+                f"ðŸ—„ Ù…Ø³Ø§Ø± DB: {DB_PATH}",
+            )
         else:
             jobs = {
-                "sendnews": ("⏳ جاري جمع الأخبار...", publish_news),
-                "sendtools": ("⏳ جاري فحص GitHub...", publish_github_tools),
-                "senddeals": ("⏳ جاري مسح العروض...", publish_deals),
-                "sendpapers": ("⏳ جاري جلب أبحاث ArXiv...", publish_arxiv),
-                "sendmodels": ("⏳ جاري فحص النماذج الرائجة...", publish_trending_models),
-                "breaking": ("🚨 جاري جمع آخر التطورات العاجلة بمجال الـ AI Agents...", publish_breaking),
+                "sendnews": ("â³ Ø¬Ø§Ø±ÙŠ Ø¬Ù…Ø¹ Ø§Ù„Ø£Ø®Ø¨Ø§Ø±...", publish_news),
+                "sendtools": ("â³ Ø¬Ø§Ø±ÙŠ ÙØ­Øµ GitHub...", publish_github_tools),
+                "senddeals": ("â³ Ø¬Ø§Ø±ÙŠ Ù…Ø³Ø­ Ø§Ù„Ø¹Ø±ÙˆØ¶...", publish_deals),
+                "sendpapers": ("â³ Ø¬Ø§Ø±ÙŠ Ø¬Ù„Ø¨ Ø£Ø¨Ø­Ø§Ø« ArXiv...", publish_arxiv),
+                "sendmodels": ("â³ Ø¬Ø§Ø±ÙŠ ÙØ­Øµ Ø§Ù„Ù†Ù…Ø§Ø°Ø¬ Ø§Ù„Ø±Ø§Ø¦Ø¬Ø©...", publish_trending_models),
+                "breaking": ("ðŸš¨ Ø¬Ø§Ø±ÙŠ Ø¬Ù…Ø¹ Ø¢Ø®Ø± Ø§Ù„ØªØ·ÙˆØ±Ø§Øª Ø§Ù„Ø¹Ø§Ø¬Ù„Ø© Ø¨Ù…Ø¬Ø§Ù„ Ø§Ù„Ù€ AI Agents...", publish_breaking),
             }
             wait_text, fn = jobs[cmd]
             bot.reply_to(msg, wait_text)
@@ -1082,7 +1110,7 @@ def register_handlers(bot: telebot.TeleBot) -> None:
                 bot.reply_to(msg, fn())
             except Exception as exc:
                 log.exception("On-demand job %s failed", cmd)
-                bot.reply_to(msg, f"❌ صار خطأ: {exc}")
+                bot.reply_to(msg, f"âŒ ØµØ§Ø± Ø®Ø·Ø£: {exc}")
 
     @bot.message_handler(commands=["start", "chat", "dl", "build", "prompt", "library"])
     def cmd_handler(msg):
@@ -1091,30 +1119,30 @@ def register_handlers(bot: telebot.TeleBot) -> None:
         USER_STATE[uid] = cmd
         if cmd == "start":
             USER_STATE[uid] = "chat"
-            bot.reply_to(msg, "🚀 أهلاً بك! النظام شغال ومستعد. استخدم القائمة (Menu) لاختيار الأداة.")
+            bot.reply_to(msg, "ðŸš€ Ø£Ù‡Ù„Ø§Ù‹ Ø¨Ùƒ! Ø§Ù„Ù†Ø¸Ø§Ù… Ø´ØºØ§Ù„ ÙˆÙ…Ø³ØªØ¹Ø¯. Ø§Ø³ØªØ®Ø¯Ù… Ø§Ù„Ù‚Ø§Ø¦Ù…Ø© (Menu) Ù„Ø§Ø®ØªÙŠØ§Ø± Ø§Ù„Ø£Ø¯Ø§Ø©.")
         elif cmd == "chat":
             USER_STATE[uid] = "chat"
-            bot.reply_to(msg, "💬 وضع الدردشة الذكية فعّال. اسألني أي شي أو دزلي بصمة صوت.")
+            bot.reply_to(msg, "ðŸ’¬ ÙˆØ¶Ø¹ Ø§Ù„Ø¯Ø±Ø¯Ø´Ø© Ø§Ù„Ø°ÙƒÙŠØ© ÙØ¹Ù‘Ø§Ù„. Ø§Ø³Ø£Ù„Ù†ÙŠ Ø£ÙŠ Ø´ÙŠ Ø£Ùˆ Ø¯Ø²Ù„ÙŠ Ø¨ØµÙ…Ø© ØµÙˆØª.")
         elif cmd == "dl":
-            bot.reply_to(msg, "📥 وضع التحميل فعّال. دزلي رابط (يوتيوب أو غيره). للإلغاء اضغط /chat.")
+            bot.reply_to(msg, "ðŸ“¥ ÙˆØ¶Ø¹ Ø§Ù„ØªØ­Ù…ÙŠÙ„ ÙØ¹Ù‘Ø§Ù„. Ø¯Ø²Ù„ÙŠ Ø±Ø§Ø¨Ø· (ÙŠÙˆØªÙŠÙˆØ¨ Ø£Ùˆ ØºÙŠØ±Ù‡). Ù„Ù„Ø¥Ù„ØºØ§Ø¡ Ø§Ø¶ØºØ· /chat.")
         elif cmd == "build":
-            bot.reply_to(msg, "🏗️ وضع هندسة المشاريع: اكتبلي فكرتك وراح انطيك التقنيات وخطة عمل وطرق ربح.")
+            bot.reply_to(msg, "ðŸ—ï¸ ÙˆØ¶Ø¹ Ù‡Ù†Ø¯Ø³Ø© Ø§Ù„Ù…Ø´Ø§Ø±ÙŠØ¹: Ø§ÙƒØªØ¨Ù„ÙŠ ÙÙƒØ±ØªÙƒ ÙˆØ±Ø§Ø­ Ø§Ù†Ø·ÙŠÙƒ Ø§Ù„ØªÙ‚Ù†ÙŠØ§Øª ÙˆØ®Ø·Ø© Ø¹Ù…Ù„ ÙˆØ·Ø±Ù‚ Ø±Ø¨Ø­.")
         elif cmd == "prompt":
-            bot.reply_to(msg, "🎯 وضع مهندس الأوامر: أرسل فكرتك وراح احولها لـ Prompt احترافي.")
+            bot.reply_to(msg, "ðŸŽ¯ ÙˆØ¶Ø¹ Ù…Ù‡Ù†Ø¯Ø³ Ø§Ù„Ø£ÙˆØ§Ù…Ø±: Ø£Ø±Ø³Ù„ ÙÙƒØ±ØªÙƒ ÙˆØ±Ø§Ø­ Ø§Ø­ÙˆÙ„Ù‡Ø§ Ù„Ù€ Prompt Ø§Ø­ØªØ±Ø§ÙÙŠ.")
         elif cmd == "library":
             USER_STATE[uid] = "chat"
             saved = USER_LIBRARY.get(uid, [])
-            bot.reply_to(msg, "🔖 مكتبتك:\n\n" + "\n".join(saved) if saved else "مكتبتك فارغة.")
+            bot.reply_to(msg, "ðŸ”– Ù…ÙƒØªØ¨ØªÙƒ:\n\n" + "\n".join(saved) if saved else "Ù…ÙƒØªØ¨ØªÙƒ ÙØ§Ø±ØºØ©.")
 
     @bot.message_handler(
         func=lambda m: bool(m.text) and "github.com" in m.text and not m.text.startswith("/")
     )
     def github_link(msg):
-        wait = bot.reply_to(msg, "⏳ جاري سحب أكواد المستودع...")
+        wait = bot.reply_to(msg, "â³ Ø¬Ø§Ø±ÙŠ Ø³Ø­Ø¨ Ø£ÙƒÙˆØ§Ø¯ Ø§Ù„Ù…Ø³ØªÙˆØ¯Ø¹...")
         try:
             m = re.search(r"github\.com/([\w-]+/[\w.-]+)", msg.text.strip())
             if not m:
-                bot.edit_message_text("❌ رابط GitHub غير صحيح.", msg.chat.id, wait.message_id)
+                bot.edit_message_text("âŒ Ø±Ø§Ø¨Ø· GitHub ØºÙŠØ± ØµØ­ÙŠØ­.", msg.chat.id, wait.message_id)
                 return
             repo = m.group(1).rstrip("/")
             resp = requests.get(f"https://gitingest.com/raw/{repo}",
@@ -1122,18 +1150,18 @@ def register_handlers(bot: telebot.TeleBot) -> None:
             if resp.status_code == 200 and resp.content:
                 stream = io.BytesIO(resp.content)
                 stream.name = f"{repo.replace('/', '_')}_source.txt"
-                bot.send_document(msg.chat.id, stream, caption="✅ اكتمل السحب! تفضل المشروع.")
+                bot.send_document(msg.chat.id, stream, caption="âœ… Ø§ÙƒØªÙ…Ù„ Ø§Ù„Ø³Ø­Ø¨! ØªÙØ¶Ù„ Ø§Ù„Ù…Ø´Ø±ÙˆØ¹.")
                 bot.delete_message(msg.chat.id, wait.message_id)
             else:
-                bot.edit_message_text("❌ ما كدرت اسحب المستودع (خاص أو كبير جداً).",
+                bot.edit_message_text("âŒ Ù…Ø§ ÙƒØ¯Ø±Øª Ø§Ø³Ø­Ø¨ Ø§Ù„Ù…Ø³ØªÙˆØ¯Ø¹ (Ø®Ø§Øµ Ø£Ùˆ ÙƒØ¨ÙŠØ± Ø¬Ø¯Ø§Ù‹).",
                                       msg.chat.id, wait.message_id)
         except Exception:
             log.exception("GitHub fetch failed")
-            bot.edit_message_text("❌ صار خطأ أثناء السحب.", msg.chat.id, wait.message_id)
+            bot.edit_message_text("âŒ ØµØ§Ø± Ø®Ø·Ø£ Ø£Ø«Ù†Ø§Ø¡ Ø§Ù„Ø³Ø­Ø¨.", msg.chat.id, wait.message_id)
 
     @bot.message_handler(content_types=["document"])
     def handle_document(msg):
-        bot.reply_to(msg, "⏳ جاري قراءة الملف بعمق...")
+        bot.reply_to(msg, "â³ Ø¬Ø§Ø±ÙŠ Ù‚Ø±Ø§Ø¡Ø© Ø§Ù„Ù…Ù„Ù Ø¨Ø¹Ù…Ù‚...")
         try:
             info = bot.get_file(msg.document.file_id)
             blob = bot.download_file(info.file_path)
@@ -1143,13 +1171,13 @@ def register_handlers(bot: telebot.TeleBot) -> None:
             else:
                 text = blob.decode("utf-8", errors="ignore")
             sys_prompt = (
-                "أنت باحث ذكي عراقي. اقرأ المستند واستخرج: 1) الخلاصة المفيدة، "
-                "2) النقاط القابلة للتطبيق العملي. " + _IRAQI_STYLE
+                "Ø£Ù†Øª Ø¨Ø§Ø­Ø« Ø°ÙƒÙŠ Ø¹Ø±Ø§Ù‚ÙŠ. Ø§Ù‚Ø±Ø£ Ø§Ù„Ù…Ø³ØªÙ†Ø¯ ÙˆØ§Ø³ØªØ®Ø±Ø¬: 1) Ø§Ù„Ø®Ù„Ø§ØµØ© Ø§Ù„Ù…ÙÙŠØ¯Ø©ØŒ "
+                "2) Ø§Ù„Ù†Ù‚Ø§Ø· Ø§Ù„Ù‚Ø§Ø¨Ù„Ø© Ù„Ù„ØªØ·Ø¨ÙŠÙ‚ Ø§Ù„Ø¹Ù…Ù„ÙŠ. " + _IRAQI_STYLE
             )
             bot.reply_to(msg, LLM.chat(sys_prompt, text[:15000]))
         except Exception:
             log.exception("Document handling failed")
-            bot.reply_to(msg, "⚠️ مشكلة بقراءة الملف.")
+            bot.reply_to(msg, "âš ï¸ Ù…Ø´ÙƒÙ„Ø© Ø¨Ù‚Ø±Ø§Ø¡Ø© Ø§Ù„Ù…Ù„Ù.")
 
     @bot.message_handler(content_types=["text", "voice"])
     def orchestrator(msg):
@@ -1164,83 +1192,83 @@ def register_handlers(bot: telebot.TeleBot) -> None:
 
         # Resolve input text (transcribe voice if needed).
         if msg.content_type == "voice":
-            bot.reply_to(msg, "🎙️ جاري تحويل الصوت إلى نص...")
+            bot.reply_to(msg, "ðŸŽ™ï¸ Ø¬Ø§Ø±ÙŠ ØªØ­ÙˆÙŠÙ„ Ø§Ù„ØµÙˆØª Ø¥Ù„Ù‰ Ù†Øµ...")
             info = bot.get_file(msg.voice.file_id)
             blob = bot.download_file(info.file_path)
             text = LLM.transcribe(blob)
             if not text:
-                bot.reply_to(msg, "⚠️ فشل تحويل الصوت لنص.")
+                bot.reply_to(msg, "âš ï¸ ÙØ´Ù„ ØªØ­ÙˆÙŠÙ„ Ø§Ù„ØµÙˆØª Ù„Ù†Øµ.")
                 return
-            bot.reply_to(msg, f"📝 سمعتك تكول:\n{text}\n\n⏳ جاري التنفيذ...")
+            bot.reply_to(msg, f"ðŸ“ Ø³Ù…Ø¹ØªÙƒ ØªÙƒÙˆÙ„:\n{text}\n\nâ³ Ø¬Ø§Ø±ÙŠ Ø§Ù„ØªÙ†ÙÙŠØ°...")
         else:
             text = msg.text.strip()
         if not text:
-            bot.reply_to(msg, "⚠️ ما كدرت افهم الرسالة.")
+            bot.reply_to(msg, "âš ï¸ Ù…Ø§ ÙƒØ¯Ø±Øª Ø§ÙÙ‡Ù… Ø§Ù„Ø±Ø³Ø§Ù„Ø©.")
             return
 
         # Mode dispatch.
         if state == "dl":
             if not text.startswith("http"):
-                bot.reply_to(msg, "⚠️ هذا مو رابط. دزلي رابط شغال أو اضغط /chat للإلغاء.")
+                bot.reply_to(msg, "âš ï¸ Ù‡Ø°Ø§ Ù…Ùˆ Ø±Ø§Ø¨Ø·. Ø¯Ø²Ù„ÙŠ Ø±Ø§Ø¨Ø· Ø´ØºØ§Ù„ Ø£Ùˆ Ø§Ø¶ØºØ· /chat Ù„Ù„Ø¥Ù„ØºØ§Ø¡.")
                 return
-            bot.reply_to(msg, "⏳ جاري التحميل بوضع تخطي الحظر...")
+            bot.reply_to(msg, "â³ Ø¬Ø§Ø±ÙŠ Ø§Ù„ØªØ­Ù…ÙŠÙ„ Ø¨ÙˆØ¶Ø¹ ØªØ®Ø·ÙŠ Ø§Ù„Ø­Ø¸Ø±...")
             try:
                 if is_youtube_url(text):
                     path = download_youtube_audio(text)
                     with open(path, "rb") as f:
-                        bot.send_audio(CHAT_ID, f, caption="✅ تم تحميل الصوت.")
+                        bot.send_audio(CHAT_ID, f, caption="âœ… ØªÙ… ØªØ­Ù…ÙŠÙ„ Ø§Ù„ØµÙˆØª.")
                     os.remove(path)
-                    bot.reply_to(msg, "✅ تم الرفع لقناتك.")
+                    bot.reply_to(msg, "âœ… ØªÙ… Ø§Ù„Ø±ÙØ¹ Ù„Ù‚Ù†Ø§ØªÙƒ.")
                 elif UniversalDownloader:
                     res = UniversalDownloader().download_media(text)
                     if res.get("type") == "direct":
                         with open(res["path"], "rb") as f:
-                            bot.send_document(CHAT_ID, f, caption=f"✅ {res.get('title','')}")
+                            bot.send_document(CHAT_ID, f, caption=f"âœ… {res.get('title','')}")
                         os.remove(res["path"])
                     elif res.get("type") == "link":
-                        bot.send_message(CHAT_ID, f"📦 ملف ضخم:\n{res.get('title','')}\n🔗 {res.get('url','')}")
-                    bot.reply_to(msg, "✅ تم الرفع لقناتك.")
+                        bot.send_message(CHAT_ID, f"ðŸ“¦ Ù…Ù„Ù Ø¶Ø®Ù…:\n{res.get('title','')}\nðŸ”— {res.get('url','')}")
+                    bot.reply_to(msg, "âœ… ØªÙ… Ø§Ù„Ø±ÙØ¹ Ù„Ù‚Ù†Ø§ØªÙƒ.")
                 else:
-                    bot.reply_to(msg, "⚠️ تحميل الروابط العامة غير مفعّل (downloader غير موجود). اليوتيوب يشتغل عادي.")
+                    bot.reply_to(msg, "âš ï¸ ØªØ­Ù…ÙŠÙ„ Ø§Ù„Ø±ÙˆØ§Ø¨Ø· Ø§Ù„Ø¹Ø§Ù…Ø© ØºÙŠØ± Ù…ÙØ¹Ù‘Ù„ (downloader ØºÙŠØ± Ù…ÙˆØ¬ÙˆØ¯). Ø§Ù„ÙŠÙˆØªÙŠÙˆØ¨ ÙŠØ´ØªØºÙ„ Ø¹Ø§Ø¯ÙŠ.")
             except Exception as exc:
-                bot.reply_to(msg, f"❌ فشل التحميل: {exc}")
+                bot.reply_to(msg, f"âŒ ÙØ´Ù„ Ø§Ù„ØªØ­Ù…ÙŠÙ„: {exc}")
 
         elif state == "build":
             sys_prompt = (
-                "أنت مهندس برمجيات ومستشار تقني عراقي. للفكرة المرسلة قدّم: "
-                "1) تلخيص بجملتين، 2) التقنيات المقترحة وسببها، 3) خطة عمل خطوة بخطوة، "
-                "4) طرق الربح. " + _IRAQI_STYLE
+                "Ø£Ù†Øª Ù…Ù‡Ù†Ø¯Ø³ Ø¨Ø±Ù…Ø¬ÙŠØ§Øª ÙˆÙ…Ø³ØªØ´Ø§Ø± ØªÙ‚Ù†ÙŠ Ø¹Ø±Ø§Ù‚ÙŠ. Ù„Ù„ÙÙƒØ±Ø© Ø§Ù„Ù…Ø±Ø³Ù„Ø© Ù‚Ø¯Ù‘Ù…: "
+                "1) ØªÙ„Ø®ÙŠØµ Ø¨Ø¬Ù…Ù„ØªÙŠÙ†ØŒ 2) Ø§Ù„ØªÙ‚Ù†ÙŠØ§Øª Ø§Ù„Ù…Ù‚ØªØ±Ø­Ø© ÙˆØ³Ø¨Ø¨Ù‡Ø§ØŒ 3) Ø®Ø·Ø© Ø¹Ù…Ù„ Ø®Ø·ÙˆØ© Ø¨Ø®Ø·ÙˆØ©ØŒ "
+                "4) Ø·Ø±Ù‚ Ø§Ù„Ø±Ø¨Ø­. " + _IRAQI_STYLE
             )
             bot.reply_to(msg, LLM.chat(sys_prompt, text, temperature=0.5))
 
         elif state == "prompt":
             sys_prompt = (
-                "أنت مهندس Prompts محترف. حوّل فكرة المستخدم إلى Prompt دقيق يحتوي: "
-                "دور النموذج، المهمة بالتفصيل، التنسيق المطلوب، والقيود. اكتب الـ Prompt "
-                "بالإنكليزية، وأضف شرح بسيط بالعربي عن طريقة استخدامه."
+                "Ø£Ù†Øª Ù…Ù‡Ù†Ø¯Ø³ Prompts Ù…Ø­ØªØ±Ù. Ø­ÙˆÙ‘Ù„ ÙÙƒØ±Ø© Ø§Ù„Ù…Ø³ØªØ®Ø¯Ù… Ø¥Ù„Ù‰ Prompt Ø¯Ù‚ÙŠÙ‚ ÙŠØ­ØªÙˆÙŠ: "
+                "Ø¯ÙˆØ± Ø§Ù„Ù†Ù…ÙˆØ°Ø¬ØŒ Ø§Ù„Ù…Ù‡Ù…Ø© Ø¨Ø§Ù„ØªÙØµÙŠÙ„ØŒ Ø§Ù„ØªÙ†Ø³ÙŠÙ‚ Ø§Ù„Ù…Ø·Ù„ÙˆØ¨ØŒ ÙˆØ§Ù„Ù‚ÙŠÙˆØ¯. Ø§ÙƒØªØ¨ Ø§Ù„Ù€ Prompt "
+                "Ø¨Ø§Ù„Ø¥Ù†ÙƒÙ„ÙŠØ²ÙŠØ©ØŒ ÙˆØ£Ø¶Ù Ø´Ø±Ø­ Ø¨Ø³ÙŠØ· Ø¨Ø§Ù„Ø¹Ø±Ø¨ÙŠ Ø¹Ù† Ø·Ø±ÙŠÙ‚Ø© Ø§Ø³ØªØ®Ø¯Ø§Ù…Ù‡."
             )
             bot.reply_to(msg, LLM.chat(sys_prompt, text, temperature=0.4))
 
         elif state == "fetch":
             if not text.startswith("http"):
-                bot.reply_to(msg, "⚠️ أرسل رابط مستودع GitHub.")
+                bot.reply_to(msg, "âš ï¸ Ø£Ø±Ø³Ù„ Ø±Ø§Ø¨Ø· Ù…Ø³ØªÙˆØ¯Ø¹ GitHub.")
                 return
             zip_url = text.rstrip("/") + "/archive/refs/heads/main.zip"
-            bot.reply_to(msg, f"📦 رابط تحميل ZIP:\n{zip_url}\n(إذا كان الفرع الرئيسي اسمه main)")
+            bot.reply_to(msg, f"ðŸ“¦ Ø±Ø§Ø¨Ø· ØªØ­Ù…ÙŠÙ„ ZIP:\n{zip_url}\n(Ø¥Ø°Ø§ ÙƒØ§Ù† Ø§Ù„ÙØ±Ø¹ Ø§Ù„Ø±Ø¦ÙŠØ³ÙŠ Ø§Ø³Ù…Ù‡ main)")
 
         else:  # chat (default)
             _add_mem(uid, "user", text)
             messages = [{"role": "system", "content":
-                         "أنت مساعد ذكي ومبرمج عراقي خبير. أجب بدقة وبلهجة عراقية لطيفة مع أمثلة عملية إذا أمكن."}]
+                         "Ø£Ù†Øª Ù…Ø³Ø§Ø¹Ø¯ Ø°ÙƒÙŠ ÙˆÙ…Ø¨Ø±Ù…Ø¬ Ø¹Ø±Ø§Ù‚ÙŠ Ø®Ø¨ÙŠØ±. Ø£Ø¬Ø¨ Ø¨Ø¯Ù‚Ø© ÙˆØ¨Ù„Ù‡Ø¬Ø© Ø¹Ø±Ø§Ù‚ÙŠØ© Ù„Ø·ÙŠÙØ© Ù…Ø¹ Ø£Ù…Ø«Ù„Ø© Ø¹Ù…Ù„ÙŠØ© Ø¥Ø°Ø§ Ø£Ù…ÙƒÙ†."}]
             messages.extend(_get_mem(uid))
             reply = LLM.chat_history(messages, temperature=0.7)
             _add_mem(uid, "assistant", reply)
             bot.reply_to(msg, reply)
 
 
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 9. BOOTSTRAP
-# ════════════════════════════════════════════════════════════════════════
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 def build_scheduler() -> BackgroundScheduler:
     """Register all cron jobs (staggered to avoid LLM/API bursts)."""
@@ -1257,7 +1285,7 @@ def main() -> None:
     global DB, LLM, BOT
 
     if not TELEGRAM_TOKEN or not GROQ_API_KEY:
-        log.critical("النظام متوقف: TELEGRAM_TOKEN أو GROQ_API_KEY مفقود.")
+        log.critical("Ø§Ù„Ù†Ø¸Ø§Ù… Ù…ØªÙˆÙ‚Ù: TELEGRAM_TOKEN Ø£Ùˆ GROQ_API_KEY Ù…ÙÙ‚ÙˆØ¯.")
         sys.exit(1)
 
     DB = Database(DB_PATH)
@@ -1271,12 +1299,12 @@ def main() -> None:
     scheduler.start()
     log.info("Scheduler started with %d jobs", len(scheduler.get_jobs()))
 
-    log.info("🚀 AI OS starting (long polling)...")
+    log.info("ðŸš€ AI OS starting (long polling)...")
     while True:
         try:
             BOT.infinity_polling(timeout=20, long_polling_timeout=10)
         except Exception as exc:
-            log.error("Polling crashed: %s — restarting in 5s", exc)
+            log.error("Polling crashed: %s â€” restarting in 5s", exc)
             time.sleep(5)
 
 
