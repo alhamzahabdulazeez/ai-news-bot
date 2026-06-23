@@ -119,6 +119,14 @@ _PROVIDER_NODES_CONFIG = [
     ),
 ]
 
+# Maps each known base URL to the env var that holds its key. Used by
+# revalidate_providers() and _ordered_nodes() to resolve keys for all nodes,
+# including dynamically discovered ones that share a base URL.
+_BASE_URL_TO_KEY_ENV: dict[str, str] = {
+    cfg[2].rstrip("/"): cfg[5]
+    for cfg in _PROVIDER_NODES_CONFIG
+}
+
 WHISPER_MODEL = "whisper-large-v3"  # Groq-hosted; only audio-capable nodes transcribe.
 
 # Curated AI/ML news feeds. Dead feeds are skipped automatically by feedparser.
@@ -555,9 +563,36 @@ class LLMOrchestrator:
         return [n.node_id for n in self._nodes]
 
     def _ordered_nodes(self) -> list[_ProviderNode]:
-        """Sort: non-dead first, non-rate-limited next, then priority, then latency."""
+        """Sort: non-dead first, non-rate-limited next, then priority, then latency.
+
+        Includes statically configured nodes AND any discovered nodes that were
+        enrolled into provider_health by discover_openrouter_free_models().
+        """
         now_iso = datetime.now(tz=timezone.utc).isoformat()
         health = DB.get_all_provider_health()
+        static_ids = {n.node_id for n in self._nodes}
+
+        # Augment with dynamically discovered nodes (e.g. openrouter:model:free).
+        all_nodes: list[_ProviderNode] = list(self._nodes)
+        for node_id, h in health.items():
+            if node_id in static_ids:
+                continue
+            base_url = h.get("base_url", "").rstrip("/")
+            key_env = _BASE_URL_TO_KEY_ENV.get(base_url)
+            if not key_env:
+                continue
+            api_key = os.environ.get(key_env, "").strip()
+            if not api_key:
+                continue
+            all_nodes.append(_ProviderNode(
+                node_id=node_id,
+                provider=h.get("provider", "openrouter"),
+                base_url=h["base_url"],
+                model=h["model"],
+                priority=h.get("priority", 3),
+                api_key=api_key,
+                supports_audio=False,
+            ))
 
         def _key(n: _ProviderNode) -> tuple:
             h = health.get(n.node_id, {})
@@ -566,7 +601,7 @@ class LLMOrchestrator:
             is_rl = h.get("status") == "rate_limited" and rl_until > now_iso
             return (is_dead, is_rl, n.priority, h.get("avg_latency_ms", 0.0))
 
-        return sorted(self._nodes, key=_key)
+        return sorted(all_nodes, key=_key)
 
     def _try_node(
         self, node: _ProviderNode, messages: list[dict], temperature: float, max_tokens: int
@@ -670,6 +705,150 @@ def validate_providers() -> None:
         except Exception as exc:
             DB.record_provider_failure(node.node_id, str(exc))
             log.warning("Provider %s: FAIL — %s", node.node_id, exc)
+
+
+def revalidate_providers() -> None:
+    """Ping ALL nodes in provider_health — static and discovered — and update status.
+
+    Unlike validate_providers() (which covers only LLM._nodes), this reaches
+    every row in the DB, including models enrolled by discover_openrouter_free_models().
+    Dead nodes are revived for a retry; rate-limited nodes that haven't expired
+    are skipped. Resolves API keys via _BASE_URL_TO_KEY_ENV from the owner's env.
+    """
+    if not DB:
+        return
+    all_health = DB.get_all_provider_health()
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+
+    for node_id, h in all_health.items():
+        base_url = h.get("base_url", "").rstrip("/")
+        key_env = _BASE_URL_TO_KEY_ENV.get(base_url)
+        if not key_env:
+            log.debug("revalidate: unknown base_url for %s — skipping", node_id)
+            continue
+        api_key = os.environ.get(key_env, "").strip()
+        if not api_key:
+            log.debug("revalidate: %s key %s not in env — skipping", node_id, key_env)
+            continue
+
+        rl_until = h.get("rate_limited_until") or ""
+        if h.get("status") == "rate_limited" and rl_until > now_iso:
+            log.info("revalidate: %s rate-limited until %s — skipping", node_id, rl_until)
+            continue
+
+        if h.get("status") == "dead":
+            DB.revive_provider(node_id)
+            log.info("revalidate: %s revived for retry", node_id)
+
+        try:
+            t0 = time.time()
+            _call_openai_compat(
+                h["base_url"], api_key, h["model"],
+                [{"role": "user", "content": "1"}],
+                temperature=0.0, max_tokens=1, timeout=15,
+            )
+            latency_ms = (time.time() - t0) * 1000
+            DB.record_provider_success(node_id, latency_ms)
+            log.info("revalidate: %s OK (%.0fms)", node_id, latency_ms)
+        except _RateLimitedError as exc:
+            retry_secs = exc.retry_after_secs or 120
+            until = (datetime.now(tz=timezone.utc) + timedelta(seconds=retry_secs)).isoformat()
+            DB.record_provider_rate_limit(node_id, until)
+            log.warning("revalidate: %s rate-limited until %s", node_id, until)
+        except Exception as exc:
+            DB.record_provider_failure(node_id, str(exc))
+            log.warning("revalidate: %s FAIL — %s", node_id, exc)
+
+
+def discover_openrouter_free_models() -> None:
+    """Auto-enrol newly-listed OpenRouter :free models into provider_health.
+
+    Uses ONLY the owner's OPENROUTER_API_KEY — never fetches keys from third
+    parties. Each :free candidate that isn't already in the DB is pinged once;
+    only models returning HTTP 200 are persisted. New nodes slot into the
+    existing failover ordering via _ordered_nodes() with no caller changes.
+    """
+    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not or_key:
+        return
+
+    OR_BASE = "https://openrouter.ai/api/v1"
+    OR_PRIORITY = 3  # same priority tier as the static OpenRouter node
+
+    models_data: list[dict] = []
+    delay = 2.0
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(
+                f"{OR_BASE}/models",
+                headers={
+                    "Authorization": f"Bearer {or_key}",
+                    "User-Agent": "TelegramAINewsBot/2.0",
+                },
+                timeout=15,
+            )
+            if resp.status_code in (429, 500, 502, 503):
+                log.warning(
+                    "discover_openrouter_free_models: models list -> %d (attempt %d), backing off %.0fs",
+                    resp.status_code, attempt, delay,
+                )
+                time.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            models_data = resp.json().get("data", [])
+            break
+        except Exception as exc:
+            log.warning("discover_openrouter_free_models: fetch attempt %d failed: %s", attempt, exc)
+            time.sleep(delay)
+            delay *= 2
+
+    if not models_data:
+        log.warning("discover_openrouter_free_models: no models returned — skipping")
+        return
+
+    free_candidates = [
+        m for m in models_data
+        if isinstance(m, dict) and str(m.get("id", "")).endswith(":free")
+    ]
+    log.info("discover_openrouter_free_models: %d :free candidates", len(free_candidates))
+
+    existing = DB.get_all_provider_health()
+    enrolled = 0
+
+    for m in free_candidates:
+        model_id = m.get("id", "")
+        if not model_id:
+            continue
+        node_id = f"openrouter:{model_id}"
+        if node_id in existing:
+            continue  # already known; revalidate_providers() keeps its health current
+
+        try:
+            t0 = time.time()
+            _call_openai_compat(
+                OR_BASE, or_key, model_id,
+                [{"role": "user", "content": "1"}],
+                temperature=0.0, max_tokens=1, timeout=15,
+            )
+            latency_ms = (time.time() - t0) * 1000
+            DB.upsert_provider_node(node_id, "openrouter", model_id, OR_BASE, OR_PRIORITY)
+            DB.record_provider_success(node_id, latency_ms)
+            enrolled += 1
+            log.info("discover_openrouter_free_models: enrolled %s (%.0fms)", model_id, latency_ms)
+        except _RateLimitedError as exc:
+            retry_secs = exc.retry_after_secs or 60
+            log.warning(
+                "discover_openrouter_free_models: %s rate-limited (retry in %ds) — skipping",
+                model_id, retry_secs,
+            )
+        except Exception as exc:
+            log.debug(
+                "discover_openrouter_free_models: %s ping failed (%s) — not enrolled",
+                model_id, exc,
+            )
+
+    log.info("discover_openrouter_free_models: enrolled %d new :free model(s)", enrolled)
 
 
 def _strip_html(text: str) -> str:
@@ -1402,6 +1581,7 @@ def register_handlers(bot: telebot.TeleBot) -> None:
         elif cmd == "providers":
             health = DB.get_all_provider_health()
             configured_ids = {n.node_id for n in LLM._nodes}
+            static_ids = {cfg[0] for cfg in _PROVIDER_NODES_CONFIG}
             now_iso = datetime.now(tz=timezone.utc).isoformat()
             lines = ["🔧 حالة مزودو الذكاء الاصطناعي:\n"]
             for (nid, _prov, _url, model, _pri, key_env, _audio) in _PROVIDER_NODES_CONFIG:
@@ -1422,6 +1602,23 @@ def register_handlers(bot: telebot.TeleBot) -> None:
                 else:
                     detail = f"❌ معطل ({failures} خطأ) | آخر خطأ: {last_err}"
                 lines.append(f"{nid} | {model}\n   {detail}")
+            discovered = {nid: h for nid, h in health.items() if nid not in static_ids}
+            if discovered:
+                lines.append("\n🔍 نماذج OpenRouter مكتشفة تلقائياً:")
+                for nid, h in sorted(discovered.items()):
+                    model = h.get("model", nid)
+                    status = h.get("status", "active")
+                    latency = h.get("avg_latency_ms", 0.0)
+                    last_ok = (h.get("last_ok_at") or "---")[:16]
+                    if status == "active":
+                        detail = f"✅ نشط | {latency:.0f}ms | {last_ok}"
+                    elif status == "rate_limited":
+                        rl_until = (h.get("rate_limited_until") or "")[:16]
+                        detail = f"⏳ محدود حتى: {rl_until}"
+                    else:
+                        err = (h.get("last_err") or "")[:60]
+                        detail = f"❌ معطل | {err}"
+                    lines.append(f"{model}\n   {detail}")
             bot.reply_to(msg, "\n\n".join(lines))
         else:
             jobs = {
@@ -1601,6 +1798,8 @@ def register_handlers(bot: telebot.TeleBot) -> None:
 def build_scheduler() -> BackgroundScheduler:
     """Register all cron jobs (staggered to avoid LLM/API bursts)."""
     sched = BackgroundScheduler(timezone="UTC")
+    sched.add_job(revalidate_providers, "cron", hour=8, minute=0, id="revalidate")
+    sched.add_job(discover_openrouter_free_models, "cron", hour=8, minute=30, id="discover_free")
     sched.add_job(publish_news, "cron", hour=9, minute=0, id="news")
     sched.add_job(publish_github_tools, "cron", hour=10, minute=0, id="tools")
     sched.add_job(publish_arxiv, "cron", hour=11, minute=0, id="arxiv")
