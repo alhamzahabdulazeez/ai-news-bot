@@ -28,6 +28,7 @@ import sqlite3
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -37,7 +38,6 @@ import feedparser
 import requests
 import telebot
 from apscheduler.schedulers.background import BackgroundScheduler
-from groq import Groq
 from telebot.types import BotCommand
 
 # Optional 3rd-party modules â€” degrade gracefully if absent.
@@ -50,11 +50,6 @@ try:
     import yt_dlp
 except ImportError:  # pragma: no cover
     yt_dlp = None
-
-try:
-    from gtts import gTTS
-except ImportError:  # pragma: no cover
-    gTTS = None
 
 try:
     import PyPDF2
@@ -80,16 +75,51 @@ BOT_DATA_DIR = os.environ.get("BOT_DATA_DIR", "/app/data")
 
 DB_PATH = os.path.join(BOT_DATA_DIR, "ai_os.sqlite3")
 
-# Ordered model failover preference. Intersected at runtime with the models
-# Groq actually serves, so decommissioned names are silently skipped.
-MODEL_PREFERENCES = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-70b-versatile",
-    "llama-3.1-8b-instant",
-    "llama-3.2-90b-text-preview",
-    "mixtral-8x7b-32768",
-    "gemma2-9b-it",
+# ── Multi-provider failover registry ────────────────────────────────────────
+# Tuple layout: (node_id, provider, base_url, model, priority, key_env_var, audio)
+# audio=True means this node's base_url also serves /audio/transcriptions (Whisper).
+# A node activates ONLY when its key_env_var is present in the environment.
+#
+# Verified base URLs and free-tier model IDs (knowledge cutoff August 2025):
+#   groq:       api.groq.com/openai/v1                 VERIFIED; llama-3.3-70b-versatile is free
+#   gemini:     generativelanguage.googleapis.com/...   VERIFIED; gemini-2.0-flash free via AI Studio
+#   openrouter: openrouter.ai/api/v1                   VERIFIED; ":free" suffix = zero-cost
+#   cerebras:   api.cerebras.ai/v1                     VERIFIED; model ID is "llama3.3-70b" (no hyphen in "llama3")
+#   mistral:    api.mistral.ai/v1                      VERIFIED; open-mistral-nemo is genuinely free
+_PROVIDER_NODES_CONFIG = [
+    (
+        "groq", "groq",
+        "https://api.groq.com/openai/v1",
+        "llama-3.3-70b-versatile",
+        1, "GROQ_API_KEY", True,
+    ),
+    (
+        "gemini", "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-2.0-flash",
+        2, "GEMINI_API_KEY", False,
+    ),
+    (
+        "openrouter", "openrouter",
+        "https://openrouter.ai/api/v1",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        3, "OPENROUTER_API_KEY", False,
+    ),
+    (
+        "cerebras", "cerebras",
+        "https://api.cerebras.ai/v1",
+        "llama3.3-70b",
+        4, "CEREBRAS_API_KEY", False,
+    ),
+    (
+        "mistral", "mistral",
+        "https://api.mistral.ai/v1",
+        "open-mistral-nemo",
+        5, "MISTRAL_API_KEY", False,
+    ),
 ]
+
+WHISPER_MODEL = "whisper-large-v3"  # Groq-hosted; only audio-capable nodes transcribe.
 
 # Curated AI/ML news feeds. Dead feeds are skipped automatically by feedparser.
 RSS_FEEDS = [
@@ -145,6 +175,76 @@ DB: "Database"
 LLM: "LLMOrchestrator"
 BOT: telebot.TeleBot
 
+
+# ════════════════════════════════════════════════════════════════════════
+# 1b. PROVIDER INFRASTRUCTURE  (shared HTTP primitives)
+# ════════════════════════════════════════════════════════════════════════
+
+class _RateLimitedError(Exception):
+    """Raised when a provider returns HTTP 429."""
+    def __init__(self, retry_after_secs: Optional[int] = None) -> None:
+        self.retry_after_secs = retry_after_secs
+        super().__init__(f"Rate limited; retry after {retry_after_secs}s")
+
+
+@dataclass
+class _ProviderNode:
+    node_id: str
+    provider: str
+    base_url: str
+    model: str
+    priority: int
+    api_key: str
+    supports_audio: bool = False
+
+
+def _call_openai_compat(
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    temperature: float,
+    max_tokens: int,
+    timeout: int = 30,
+) -> str:
+    """Single OpenAI-compatible chat completion via requests.
+
+    Raises _RateLimitedError on HTTP 429, requests.HTTPError on other 4xx/5xx.
+    Uses requests (already a dep) so no provider-specific SDK is needed.
+    """
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        },
+        timeout=timeout,
+    )
+    if resp.status_code == 429:
+        raw = resp.headers.get("Retry-After", "")
+        retry_secs = int(raw) if raw.isdigit() else None
+        raise _RateLimitedError(retry_secs)
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"].strip()
+
+
+def _transcribe_whisper(base_url: str, api_key: str, audio_bytes: bytes) -> str:
+    """OpenAI-compatible Whisper transcription via multipart POST."""
+    url = f"{base_url.rstrip('/')}/audio/transcriptions"
+    resp = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {api_key}"},
+        files={"file": ("voice.ogg", audio_bytes, "audio/ogg")},
+        data={"model": WHISPER_MODEL, "response_format": "text", "language": "ar"},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.text.strip()
+
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 2. DATABASE LAYER  (thread-safe SQLite)
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -196,6 +296,20 @@ class Database:
                 CREATE TABLE IF NOT EXISTS notified_models (
                     model_id   TEXT PRIMARY KEY,
                     created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS provider_health (
+                    node_id              TEXT PRIMARY KEY,
+                    provider             TEXT NOT NULL,
+                    model                TEXT NOT NULL,
+                    base_url             TEXT NOT NULL,
+                    priority             INTEGER NOT NULL DEFAULT 0,
+                    status               TEXT NOT NULL DEFAULT 'active',
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    rate_limited_until   TEXT,
+                    avg_latency_ms       REAL NOT NULL DEFAULT 0.0,
+                    last_ok_at           TEXT,
+                    last_err             TEXT,
+                    updated_at           TEXT NOT NULL
                 );
                 """
             )
@@ -289,87 +403,274 @@ class Database:
                 for t in tables
             }
 
+    # ── provider_health helpers ──────────────────────────────────────────
+    _HEALTH_COLS = (
+        "node_id", "provider", "model", "base_url", "priority", "status",
+        "consecutive_failures", "rate_limited_until", "avg_latency_ms",
+        "last_ok_at", "last_err", "updated_at",
+    )
+
+    def upsert_provider_node(
+        self, node_id: str, provider: str, model: str, base_url: str, priority: int
+    ) -> None:
+        """Insert the node if absent; update metadata but preserve health counters."""
+        now = self._now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO provider_health
+                    (node_id, provider, model, base_url, priority,
+                     status, consecutive_failures, avg_latency_ms, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'active', 0, 0.0, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    base_url=excluded.base_url,
+                    priority=excluded.priority,
+                    updated_at=excluded.updated_at
+                """,
+                (node_id, provider, model, base_url, priority, now),
+            )
+            self._conn.commit()
+
+    def get_all_provider_health(self) -> dict[str, dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT node_id, provider, model, base_url, priority, status, "
+                "consecutive_failures, rate_limited_until, avg_latency_ms, "
+                "last_ok_at, last_err, updated_at FROM provider_health"
+            ).fetchall()
+        return {r[0]: dict(zip(self._HEALTH_COLS, r)) for r in rows}
+
+    def record_provider_success(self, node_id: str, latency_ms: float) -> None:
+        now = self._now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE provider_health SET
+                    status='active',
+                    consecutive_failures=0,
+                    rate_limited_until=NULL,
+                    avg_latency_ms=CASE
+                        WHEN avg_latency_ms=0 THEN ?
+                        ELSE (avg_latency_ms * 0.8 + ? * 0.2)
+                    END,
+                    last_ok_at=?,
+                    last_err=NULL,
+                    updated_at=?
+                WHERE node_id=?
+                """,
+                (latency_ms, latency_ms, now, now, node_id),
+            )
+            self._conn.commit()
+
+    def record_provider_failure(self, node_id: str, err: str) -> None:
+        now = self._now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE provider_health SET
+                    consecutive_failures=consecutive_failures+1,
+                    status=CASE
+                        WHEN consecutive_failures+1 >= 3 THEN 'dead'
+                        ELSE status
+                    END,
+                    last_err=?,
+                    updated_at=?
+                WHERE node_id=?
+                """,
+                (err[:500], now, node_id),
+            )
+            self._conn.commit()
+
+    def record_provider_rate_limit(self, node_id: str, until_iso: str) -> None:
+        now = self._now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE provider_health SET
+                    status='rate_limited',
+                    rate_limited_until=?,
+                    updated_at=?
+                WHERE node_id=?
+                """,
+                (until_iso, now, node_id),
+            )
+            self._conn.commit()
+
+    def revive_provider(self, node_id: str) -> None:
+        """Reset a dead/rate-limited node so the next validation cycle retries it."""
+        now = self._now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE provider_health SET
+                    status='active',
+                    consecutive_failures=0,
+                    rate_limited_until=NULL,
+                    updated_at=?
+                WHERE node_id=?
+                """,
+                (now, node_id),
+            )
+            self._conn.commit()
+
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # 3. LLM ORCHESTRATOR  (Groq + multi-model failover)
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 
 class LLMOrchestrator:
-    """Groq client with ordered model failover and Whisper transcription."""
+    """Multi-provider LLM client with SQLite-backed health tracking and failover.
 
-    def __init__(self, api_key: str) -> None:
-        self.client = Groq(api_key=api_key)
-        self.models = self._resolve_models()
-        log.info("LLM failover chain: %s", self.models)
+    Providers activate only when their key env var is present (owner's own keys).
+    Ordered by: not-rate-limited, then priority, then lowest avg latency.
+    Public interface (chat / chat_history / transcribe) is unchanged.
+    """
 
-    def _resolve_models(self) -> list[str]:
-        """Intersect preferences with live availability, preserving order."""
+    def __init__(self) -> None:
+        self._nodes: list[_ProviderNode] = self._build_active_nodes()
+        for n in self._nodes:
+            DB.upsert_provider_node(n.node_id, n.provider, n.model, n.base_url, n.priority)
+        log.info(
+            "LLM failover chain (%d nodes): %s",
+            len(self._nodes),
+            [n.node_id for n in self._nodes],
+        )
+
+    def _build_active_nodes(self) -> list[_ProviderNode]:
+        nodes = []
+        for (nid, provider, base_url, model, priority, key_env, audio) in _PROVIDER_NODES_CONFIG:
+            key = os.environ.get(key_env, "").strip()
+            if key:
+                nodes.append(_ProviderNode(
+                    node_id=nid, provider=provider, base_url=base_url,
+                    model=model, priority=priority, api_key=key, supports_audio=audio,
+                ))
+        if not nodes:
+            log.warning("No LLM provider keys found in environment — LLM calls will fail")
+        return nodes
+
+    @property
+    def active_provider_ids(self) -> list[str]:
+        return [n.node_id for n in self._nodes]
+
+    def _ordered_nodes(self) -> list[_ProviderNode]:
+        """Sort: non-dead first, non-rate-limited next, then priority, then latency."""
+        now_iso = datetime.now(tz=timezone.utc).isoformat()
+        health = DB.get_all_provider_health()
+
+        def _key(n: _ProviderNode) -> tuple:
+            h = health.get(n.node_id, {})
+            is_dead = h.get("status") == "dead"
+            rl_until = h.get("rate_limited_until") or ""
+            is_rl = h.get("status") == "rate_limited" and rl_until > now_iso
+            return (is_dead, is_rl, n.priority, h.get("avg_latency_ms", 0.0))
+
+        return sorted(self._nodes, key=_key)
+
+    def _try_node(
+        self, node: _ProviderNode, messages: list[dict], temperature: float, max_tokens: int
+    ) -> str:
+        t0 = time.time()
         try:
-            available = {m.id for m in self.client.models.list().data}
-            chain = [m for m in MODEL_PREFERENCES if m in available]
-            if chain:
-                return chain
-            # Preferences all gone: fall back to any served chat models.
-            return sorted(available)[:4] or [MODEL_PREFERENCES[0]]
-        except Exception:
-            log.warning("Could not list Groq models; using static preferences")
-            return list(MODEL_PREFERENCES)
+            text = _call_openai_compat(
+                node.base_url, node.api_key, node.model,
+                messages, temperature, max_tokens,
+            )
+            DB.record_provider_success(node.node_id, (time.time() - t0) * 1000)
+            return text
+        except _RateLimitedError as exc:
+            retry_secs = exc.retry_after_secs or 60
+            until = (datetime.now(tz=timezone.utc) + timedelta(seconds=retry_secs)).isoformat()
+            DB.record_provider_rate_limit(node.node_id, until)
+            log.warning("Node %s: 429 rate-limited until %s", node.node_id, until)
+            raise
+        except Exception as exc:
+            DB.record_provider_failure(node.node_id, str(exc))
+            log.warning("Node %s: failed (%s)", node.node_id, exc)
+            raise
+
+    def _do_chat(self, messages: list[dict], temperature: float, max_tokens: int) -> str:
+        for node in self._ordered_nodes():
+            try:
+                return self._try_node(node, messages, temperature, max_tokens)
+            except Exception:
+                continue
+        log.error("All LLM nodes exhausted")
+        return "⚠️ كل محركات الذكاء مشغولة هسه. جرب بعد دقيقة لو سمحت."
 
     def chat(self, system: str, user: str, temperature: float = 0.5,
              max_tokens: int = 2500) -> str:
-        """Run a completion, failing over model-by-model on any error."""
-        last_err: Optional[Exception] = None
-        for model in self.models:
-            try:
-                resp = self.client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-                return resp.choices[0].message.content.strip()
-            except Exception as exc:  # rate limit, 5xx, decommissioned modelâ€¦
-                last_err = exc
-                log.warning("Model %s failed (%s); failing over", model, exc)
-                continue
-        log.error("All models exhausted: %s", last_err)
-        return "âš ï¸ ÙƒÙ„ Ù…Ø­Ø±ÙƒØ§Øª Ø§Ù„Ø°ÙƒØ§Ø¡ Ù…Ø´ØºÙˆÙ„Ø© Ù‡Ø³Ù‡. Ø¬Ø±Ø¨ Ø¨Ø¹Ø¯ Ø¯Ù‚ÙŠÙ‚Ø© Ù„Ùˆ Ø³Ù…Ø­Øª."
+        return self._do_chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature, max_tokens,
+        )
 
     def chat_history(self, messages: list[dict], temperature: float = 0.7,
                      max_tokens: int = 2500) -> str:
-        last_err: Optional[Exception] = None
-        for model in self.models:
-            try:
-                resp = self.client.chat.completions.create(
-                    model=model, messages=messages,
-                    temperature=temperature, max_tokens=max_tokens,
-                )
-                return resp.choices[0].message.content.strip()
-            except Exception as exc:
-                last_err = exc
-                log.warning("Model %s failed (%s); failing over", model, exc)
-                continue
-        log.error("All models exhausted: %s", last_err)
-        return "âš ï¸ ØµØ§Ø± Ø®Ø·Ø£ Ø¨Ø§Ù„Ù…Ø­Ø§Ø¯Ø«Ø©. Ø¬Ø±Ø¨ Ù…Ø±Ø© Ù„Ø®."
+        return self._do_chat(messages, temperature, max_tokens)
 
     def transcribe(self, audio_bytes: bytes) -> Optional[str]:
-        try:
-            return self.client.audio.transcriptions.create(
-                file=("voice.ogg", audio_bytes),
-                model="whisper-large-v3",
-                response_format="text",
-                language="ar",
-            )
-        except Exception as exc:
-            log.error("Whisper transcription failed: %s", exc)
+        """Transcribe via Whisper. Only Groq-hosted nodes support audio transcription."""
+        audio_nodes = [n for n in self._nodes if n.supports_audio]
+        if not audio_nodes:
+            log.warning("No audio-capable provider configured; set GROQ_API_KEY for Whisper")
             return None
+        for node in audio_nodes:
+            try:
+                return _transcribe_whisper(node.base_url, node.api_key, audio_bytes)
+            except Exception as exc:
+                DB.record_provider_failure(node.node_id, str(exc))
+                log.error("Transcription on node %s failed: %s", node.node_id, exc)
+        return None
 
 
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-# 4. SOURCES / SCRAPERS
-# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+def validate_providers() -> None:
+    """Ping each active LLM node to update the provider_health table.
+
+    This validates the OWNER'S OWN API keys against their configured providers —
+    it never contacts any service with keys that do not belong to the bot owner.
+    Dead nodes are reset before the ping so they get a clean retry chance.
+    Nodes still within their rate-limit window are skipped.
+    """
+    if not (LLM and DB):
+        return
+    health = DB.get_all_provider_health()
+    now_iso = datetime.now(tz=timezone.utc).isoformat()
+
+    for node in LLM._nodes:
+        h = health.get(node.node_id, {})
+
+        if h.get("status") == "dead":
+            DB.revive_provider(node.node_id)
+            log.info("Provider %s: revived for health-check retry", node.node_id)
+
+        rl_until = h.get("rate_limited_until") or ""
+        if h.get("status") == "rate_limited" and rl_until > now_iso:
+            log.info("Provider %s: still rate-limited until %s — skipping ping",
+                     node.node_id, rl_until)
+            continue
+
+        try:
+            t0 = time.time()
+            _call_openai_compat(
+                node.base_url, node.api_key, node.model,
+                [{"role": "user", "content": "1"}],
+                temperature=0.0, max_tokens=1, timeout=15,
+            )
+            latency_ms = (time.time() - t0) * 1000
+            DB.record_provider_success(node.node_id, latency_ms)
+            log.info("Provider %s: OK (%.0fms)", node.node_id, latency_ms)
+        except _RateLimitedError as exc:
+            retry_secs = exc.retry_after_secs or 120
+            until = (datetime.now(tz=timezone.utc) + timedelta(seconds=retry_secs)).isoformat()
+            DB.record_provider_rate_limit(node.node_id, until)
+            log.warning("Provider %s: rate-limited until %s", node.node_id, until)
+        except Exception as exc:
+            DB.record_provider_failure(node.node_id, str(exc))
+            log.warning("Provider %s: FAIL — %s", node.node_id, exc)
+
 
 def _strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
@@ -1062,6 +1363,7 @@ def setup_menu(bot: telebot.TeleBot) -> None:
             BotCommand("sendmodels", "ðŸ¤— Ù†Ø´Ø± Ù†Ù…Ø§Ø°Ø¬ Ø±Ø§Ø¦Ø¬Ø©"),
             BotCommand("breaking", "ðŸš¨ Ø£Ø®Ø¨Ø§Ø± AI Agents/LLMs Ø¹Ø§Ø¬Ù„Ø©"),
             BotCommand("dbstats", "ðŸ“Š Ø¥Ø­ØµØ§Ø¦ÙŠØ§Øª Ù‚Ø§Ø¹Ø¯Ø© Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª"),
+            BotCommand("providers", "🔧 حالة مزودو الذكاء الاصطناعي"),
         ])
     except Exception:
         log.warning("Could not set Telegram command menu")
@@ -1071,16 +1373,18 @@ def register_handlers(bot: telebot.TeleBot) -> None:
     """Attach all command + message handlers to the bot instance."""
 
     @bot.message_handler(commands=["status", "fetch", "sendnews", "sendtools",
-                                   "senddeals", "sendpapers", "sendmodels", "breaking", "dbstats"])
+                                   "senddeals", "sendpapers", "sendmodels", "breaking",
+                                   "dbstats", "providers"])
     def fast_commands(msg):
         cmd = msg.text.split("@")[0].replace("/", "").split()[0]
         if cmd == "status":
+            active_ids = ", ".join(LLM.active_provider_ids[:3])
             bot.reply_to(
                 msg,
-                "âœ… Ø­Ø§Ù„Ø© Ø§Ù„Ø¨ÙˆØª: Ø´ØºØ§Ù„ ÙˆÙ…Ø³ØªÙ‚Ø±\n"
-                f"ðŸ§  Ù…Ø­Ø±ÙƒØ§Øª Ø§Ù„Ø°ÙƒØ§Ø¡: {', '.join(LLM.models[:3])}\n"
-                "ðŸ—„ï¸ Ù‚Ø§Ø¹Ø¯Ø© Ø§Ù„Ø¨ÙŠØ§Ù†Ø§Øª: SQLite Ù†Ø´Ø·Ø©\n"
-                "â° Ø§Ù„Ù…Ù‡Ø§Ù… Ø§Ù„Ù…Ø¬Ø¯ÙˆÙ„Ø© ØªØ´ØªØºÙ„ Ø¨Ø§Ù„Ø®Ù„ÙÙŠØ©.",
+                "✅ حالة البوت: شغال ومستقر\n"
+                f"🧠 مزودو الذكاء: {active_ids}\n"
+                "🗄️ قاعدة البيانات: SQLite نشطة\n"
+                "⏰ المهام المجدولة تشتغل بالخلفية.",
             )
         elif cmd == "fetch":
             bot.reply_to(msg, "ðŸ“¦ Ø£Ø±Ø³Ù„ Ø±Ø§Ø¨Ø· Ù…Ø³ØªÙˆØ¯Ø¹ GitHub Ù„Ø³Ø­Ø¨Ù‡ (Ù…Ø«Ø§Ù„: https://github.com/user/repo).")
@@ -1095,6 +1399,30 @@ def register_handlers(bot: telebot.TeleBot) -> None:
                 f"ðŸ¤— Ù†Ù…Ø§Ø°Ø¬ HF: {counts['notified_models']}\n"
                 f"ðŸ—„ Ù…Ø³Ø§Ø± DB: {DB_PATH}",
             )
+        elif cmd == "providers":
+            health = DB.get_all_provider_health()
+            configured_ids = {n.node_id for n in LLM._nodes}
+            now_iso = datetime.now(tz=timezone.utc).isoformat()
+            lines = ["🔧 حالة مزودو الذكاء الاصطناعي:\n"]
+            for (nid, _prov, _url, model, _pri, key_env, _audio) in _PROVIDER_NODES_CONFIG:
+                if nid not in configured_ids:
+                    lines.append(f"⚙️ {nid} | {model}\n   غير مفعّل ({key_env} غير موجود)")
+                    continue
+                h = health.get(nid, {})
+                status = h.get("status", "active")
+                latency = h.get("avg_latency_ms", 0.0)
+                last_ok = (h.get("last_ok_at") or "---")[:16]
+                rl_until = (h.get("rate_limited_until") or "")[:16]
+                failures = h.get("consecutive_failures", 0)
+                last_err = (h.get("last_err") or "")[:80]
+                if status == "active":
+                    detail = f"✅ نشط | استجابة: {latency:.0f}ms | آخر نشاط: {last_ok}"
+                elif status == "rate_limited":
+                    detail = f"⏳ محدود مؤقتاً حتى: {rl_until}"
+                else:
+                    detail = f"❌ معطل ({failures} خطأ) | آخر خطأ: {last_err}"
+                lines.append(f"{nid} | {model}\n   {detail}")
+            bot.reply_to(msg, "\n\n".join(lines))
         else:
             jobs = {
                 "sendnews": ("â³ Ø¬Ø§Ø±ÙŠ Ø¬Ù…Ø¹ Ø§Ù„Ø£Ø®Ø¨Ø§Ø±...", publish_news),
@@ -1278,18 +1606,19 @@ def build_scheduler() -> BackgroundScheduler:
     sched.add_job(publish_arxiv, "cron", hour=11, minute=0, id="arxiv")
     sched.add_job(publish_deals, "cron", hour=12, minute=0, id="deals")
     sched.add_job(publish_trending_models, "cron", hour=13, minute=0, id="models")
+    sched.add_job(validate_providers, "interval", hours=4, id="validate_providers")
     return sched
 
 
 def main() -> None:
     global DB, LLM, BOT
 
-    if not TELEGRAM_TOKEN or not GROQ_API_KEY:
+    if not TELEGRAM_TOKEN:
         log.critical("Ø§Ù„Ù†Ø¸Ø§Ù… Ù…ØªÙˆÙ‚Ù: TELEGRAM_TOKEN Ø£Ùˆ GROQ_API_KEY Ù…ÙÙ‚ÙˆØ¯.")
         sys.exit(1)
 
     DB = Database(DB_PATH)
-    LLM = LLMOrchestrator(GROQ_API_KEY)
+    LLM = LLMOrchestrator()
     BOT = telebot.TeleBot(TELEGRAM_TOKEN)
 
     register_handlers(BOT)

@@ -1,8 +1,6 @@
 PyTelegramBotAPI==4.25.0
 requests==2.32.3
-groq>=0.9.0
 feedparser==6.0.11
 APScheduler==3.11.0
 yt-dlp>=2024.1.0
-gTTS>=2.5.0
 PyPDF2>=3.0.1
