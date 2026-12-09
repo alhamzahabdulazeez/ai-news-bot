@@ -1,7 +1,11 @@
+# === بداية الجزء 1 ===
 from __future__ import annotations
 
+import base64
+import difflib
 import hashlib
-import io
+import html
+import json
 import logging
 import os
 import random
@@ -10,69 +14,56 @@ import sqlite3
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-import feedparser
 import requests
 import telebot
 from apscheduler.schedulers.background import BackgroundScheduler
-from telebot.types import BotCommand
-
-try:
-    import PyPDF2
-except ImportError:
-    PyPDF2 = None
+from telebot.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-log = logging.getLogger("ai-news-bot")
+log = logging.getLogger("personal-ops-bot")
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_SAVE_REPO = os.environ.get("GITHUB_SAVE_REPO", "").strip()
 BOT_DATA_DIR = os.environ.get("BOT_DATA_DIR", "/app/data").strip() or "/app/data"
-DB_PATH = os.path.join(BOT_DATA_DIR, "ai_os.sqlite3")
+DB_PATH = os.path.join(BOT_DATA_DIR, "personal_ops.sqlite3")
 
 HTTP_TIMEOUT = 25
 TELEGRAM_MSG_LIMIT = 3900
 
-RSS_FEEDS = [
-    "https://openai.com/news/rss.xml",
-    "https://deepmind.google/blog/rss.xml",
-    "https://blog.google/technology/ai/rss/",
-    "https://techcrunch.com/category/artificial-intelligence/feed/",
-    "https://www.marktechpost.com/feed/",
-    "https://huggingface.co/blog/feed.xml",
-    "https://bair.berkeley.edu/blog/feed.xml",
-    "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+DEFAULT_OFFICIAL_REPOS = [
+    "anthropics/claude-code",
+    "modelcontextprotocol/servers",
+    "anthropics/skills",
+    "n8n-io/n8n",
 ]
-
-BREAKING_GH_QUERIES = [
-    "autonomous ai coding agent",
-    "ai agent framework",
-    "llm agent",
-]
-
-ARXIV_API = "https://export.arxiv.org/api/query"
-HF_MODELS_API = "https://huggingface.co/api/models"
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
 ]
 
-USER_MEMORY: dict[int, list[dict]] = {}
-
-SYSTEM_PROMPT_IRAQI = (
-    "أنت مساعد تقني ذكي ومتخصص بالذكاء الاصطناعي والبرمجة. "
+SYSTEM_PROMPT = (
+    "أنت مستشار تقني وتجاري عملي متخصص بالذكاء الاصطناعي وتطوير الأنظمة. "
     "تجاوب باللهجة العراقية المهذبة والواضحة والاحترافية. "
-    "تكون إجاباتك مختصرة ومفيدة ومرتبة بدون حشو."
+    "تجنّب الحشو والإنشاء؛ أعطِ خطوات عملية وأرقاماً وحقائق مباشرة فقط."
 )
+
+STOP_WORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "your", "into",
+    "https", "http", "github", "com", "www", "org", "open", "source",
+    "tool", "tools", "project", "new", "using", "based", "free", "app",
+}
+# === نهاية الجزء 1 ===
+# === بداية الجزء 2 ===
 class Database:
     def __init__(self, path: str) -> None:
         Path(os.path.dirname(path) or ".").mkdir(parents=True, exist_ok=True)
@@ -86,24 +77,40 @@ class Database:
         with self._lock:
             self._conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS published_news_hashes (
-                    hash       TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS settings (
+                    k TEXT PRIMARY KEY,
+                    v TEXT
+                );
+                CREATE TABLE IF NOT EXISTS seen_keys (
+                    key_hash   TEXT PRIMARY KEY,
+                    kind       TEXT,
+                    created_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS items (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind       TEXT,
+                    title      TEXT,
                     url        TEXT,
-                    title      TEXT,
+                    summary    TEXT,
+                    meta_json  TEXT,
                     created_at TEXT
                 );
-                CREATE TABLE IF NOT EXISTS notified_github_tools (
-                    repo_id    INTEGER PRIMARY KEY,
-                    full_name  TEXT,
-                    created_at TEXT
+                CREATE TABLE IF NOT EXISTS preferences (
+                    token TEXT PRIMARY KEY,
+                    score INTEGER NOT NULL DEFAULT 0
                 );
-                CREATE TABLE IF NOT EXISTS notified_arxiv (
-                    arxiv_id   TEXT PRIMARY KEY,
-                    title      TEXT,
-                    created_at TEXT
+                CREATE TABLE IF NOT EXISTS watched_pages (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name       TEXT,
+                    url        TEXT UNIQUE,
+                    last_hash  TEXT,
+                    last_text  TEXT,
+                    updated_at TEXT
                 );
-                CREATE TABLE IF NOT EXISTS notified_models (
-                    model_id   TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS vault (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tag        TEXT,
+                    content    TEXT,
                     created_at TEXT
                 );
                 """
@@ -115,83 +122,139 @@ class Database:
         return datetime.now(tz=timezone.utc).isoformat()
 
     @staticmethod
-    def hash_text(text: str) -> str:
+    def _hash(text: str) -> str:
         return hashlib.sha256(text.strip().lower().encode("utf-8")).hexdigest()
 
-    def news_is_new(self, key: str) -> bool:
-        h = self.hash_text(key)
+    def get_setting(self, k: str) -> Optional[str]:
         with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM published_news_hashes WHERE hash = ?", (h,)
-            ).fetchone() is None
+            row = self._conn.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+        return row[0] if row else None
 
-    def news_mark(self, key: str, url: str, title: str) -> None:
-        h = self.hash_text(key)
+    def set_setting(self, k: str, v: str) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
+            self._conn.commit()
+
+    def is_seen(self, key: str) -> bool:
+        h = self._hash(key)
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM seen_keys WHERE key_hash=?", (h,)).fetchone() is not None
+
+    def mark_seen(self, key: str, kind: str) -> None:
+        h = self._hash(key)
+        with self._lock:
+            self._conn.execute("INSERT OR IGNORE INTO seen_keys VALUES (?,?,?)", (h, kind, self._now()))
+            self._conn.commit()
+
+    def count_seen(self, kind: str) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT COUNT(*) FROM seen_keys WHERE kind=?", (kind,)).fetchone()[0]
+
+    def save_item(self, kind: str, title: str, url: str, summary: str, meta: dict) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO items (kind, title, url, summary, meta_json, created_at) VALUES (?,?,?,?,?,?)",
+                (kind, title, url, summary, json.dumps(meta, ensure_ascii=False), self._now()),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_item(self, item_id: int) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, kind, title, url, summary, meta_json FROM items WHERE id=?", (item_id,)
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0], "kind": row[1], "title": row[2],
+            "url": row[3], "summary": row[4], "meta": json.loads(row[5] or "{}"),
+        }
+
+    def update_pref(self, tokens: list[str], delta: int) -> None:
+        with self._lock:
+            for tok in tokens:
+                self._conn.execute(
+                    "INSERT INTO preferences (token, score) VALUES (?, ?) "
+                    "ON CONFLICT(token) DO UPDATE SET score = score + ?",
+                    (tok, delta, delta),
+                )
+            self._conn.commit()
+
+    def get_prefs(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT token, score FROM preferences").fetchall()
+        return {r[0]: int(r[1]) for r in rows}
+
+    def clear_prefs(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM preferences")
+            self._conn.commit()
+
+    def add_page(self, name: str, url: str, h: str, text: str) -> int:
         with self._lock:
             self._conn.execute(
-                "INSERT OR IGNORE INTO published_news_hashes VALUES (?,?,?,?)",
-                (h, url, title, self._now()),
+                "INSERT OR REPLACE INTO watched_pages (name, url, last_hash, last_text, updated_at) VALUES (?,?,?,?,?)",
+                (name, url, h, text[:25000], self._now()),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT id FROM watched_pages WHERE url=?", (url,)).fetchone()
+            return int(row[0])
+
+    def list_pages(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT id, name, url, last_hash, last_text FROM watched_pages ORDER BY id").fetchall()
+        return [{"id": r[0], "name": r[1], "url": r[2], "last_hash": r[3], "last_text": r[4]} for r in rows]
+
+    def update_page(self, pid: int, h: str, text: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE watched_pages SET last_hash=?, last_text=?, updated_at=? WHERE id=?",
+                (h, text[:25000], self._now(), pid),
             )
             self._conn.commit()
 
-    def repo_is_new(self, repo_id: int) -> bool:
+    def del_page(self, pid: int) -> bool:
         with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM notified_github_tools WHERE repo_id = ?", (repo_id,)
-            ).fetchone() is None
+            cur = self._conn.execute("DELETE FROM watched_pages WHERE id=?", (pid,))
+            self._conn.commit()
+            return cur.rowcount > 0
 
-    def repo_mark(self, repo_id: int, full_name: str) -> None:
+    def add_vault(self, tag: str, content: str) -> int:
         with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO notified_github_tools VALUES (?,?,?)",
-                (repo_id, full_name, self._now()),
+            cur = self._conn.execute(
+                "INSERT INTO vault (tag, content, created_at) VALUES (?,?,?)",
+                (tag, content, self._now()),
             )
             self._conn.commit()
+            return int(cur.lastrowid)
 
-    def arxiv_is_new(self, arxiv_id: str) -> bool:
+    def search_vault(self, query: str, limit: int = 8) -> list[dict]:
+        like = f"%{query.strip()}%"
         with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM notified_arxiv WHERE arxiv_id = ?", (arxiv_id,)
-            ).fetchone() is None
+            rows = self._conn.execute(
+                "SELECT id, tag, content, created_at FROM vault WHERE content LIKE ? OR tag LIKE ? ORDER BY id DESC LIMIT ?",
+                (like, like, limit),
+            ).fetchall()
+        return [{"id": r[0], "tag": r[1], "content": r[2], "at": r[3][:10]} for r in rows]
 
-    def arxiv_mark(self, arxiv_id: str, title: str) -> None:
+    def recent_vault(self, limit: int = 8) -> list[dict]:
         with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO notified_arxiv VALUES (?,?,?)",
-                (arxiv_id, title, self._now()),
-            )
-            self._conn.commit()
-
-    def model_is_new(self, model_id: str) -> bool:
-        with self._lock:
-            return self._conn.execute(
-                "SELECT 1 FROM notified_models WHERE model_id = ?", (model_id,)
-            ).fetchone() is None
-
-    def model_mark(self, model_id: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO notified_models VALUES (?,?)",
-                (model_id, self._now()),
-            )
-            self._conn.commit()
+            rows = self._conn.execute(
+                "SELECT id, tag, content, created_at FROM vault ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [{"id": r[0], "tag": r[1], "content": r[2], "at": r[3][:10]} for r in rows]
 
     def stats(self) -> dict[str, int]:
-        tables = [
-            "published_news_hashes",
-            "notified_github_tools",
-            "notified_arxiv",
-            "notified_models",
-        ]
         with self._lock:
             return {
-                t: self._conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-                for t in tables
+                "items": self._conn.execute("SELECT COUNT(*) FROM items").fetchone()[0],
+                "vault": self._conn.execute("SELECT COUNT(*) FROM vault").fetchone()[0],
+                "pages": self._conn.execute("SELECT COUNT(*) FROM watched_pages").fetchone()[0],
+                "prefs": self._conn.execute("SELECT COUNT(*) FROM preferences").fetchone()[0],
             }
-# --- نهاية الجزء 2 ---
-
-# --- نهاية الجزء 1 ---
-
+# === نهاية الجزء 2 ===
+# === بداية الجزء 3 ===
 SKIP_MODEL_KEYWORDS = (
     "whisper", "embed", "tts", "audio", "speech", "guard", "moderation",
     "imagen", "veo", "aqa", "rerank", "transcribe", "dall-e", "lyria",
@@ -221,12 +284,11 @@ def _rank_model(model_id: str) -> tuple:
 
 
 def _discover_openai_models(base_url: str, api_key: str, provider_name: str) -> list[str]:
-    url = f"{base_url.rstrip('/')}/models"
     models: list[str] = []
     try:
-        r = requests.get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        r = requests.get(f"{base_url.rstrip('/')}/models", headers=headers, timeout=15)
         if not r.ok:
-            log.warning("[%s] /models %s: %s", provider_name, r.status_code, r.text[:200])
             return []
         for item in r.json().get("data", []):
             mid = str(item.get("id", "")).strip()
@@ -237,18 +299,17 @@ def _discover_openai_models(base_url: str, api_key: str, provider_name: str) -> 
             models.append(mid)
     except Exception as exc:
         log.warning("[%s] model discovery error: %s", provider_name, exc)
-    return sorted(dict.fromkeys(models), key=_rank_model)[:8]
+    return sorted(dict.fromkeys(models), key=_rank_model)[:10]
 
 
 def _discover_gemini_models(base_url: str, api_key: str) -> list[str]:
-    url = f"{base_url.rstrip('/')}/models"
     models: list[str] = []
     try:
+        url = f"{base_url.rstrip('/')}/models"
         r = requests.get(url, headers={"x-goog-api-key": api_key}, timeout=15)
         if not r.ok:
             r = requests.get(url, params={"key": api_key}, timeout=15)
         if not r.ok:
-            log.warning("[gemini] /models %s: %s", r.status_code, r.text[:200])
             return []
         for item in r.json().get("models", []):
             if "generateContent" not in item.get("supportedGenerationMethods", []):
@@ -259,56 +320,17 @@ def _discover_gemini_models(base_url: str, api_key: str) -> list[str]:
             models.append(mid)
     except Exception as exc:
         log.warning("[gemini] model discovery error: %s", exc)
-    return sorted(dict.fromkeys(models), key=_rank_model)[:8]
+    return sorted(dict.fromkeys(models), key=_rank_model)[:10]
 
 
-def _call_openai(base_url: str, api_key: str, model: str, messages: list[dict], max_tokens: int) -> requests.Response:
-    return requests.post(
-        f"{base_url.rstrip('/')}/chat/completions",
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={"model": model, "messages": messages, "temperature": 0.4, "max_tokens": max_tokens},
-        timeout=45,
-    )
-
-
-def _call_gemini(base_url: str, api_key: str, model: str, messages: list[dict], max_tokens: int) -> requests.Response:
-    url = f"{base_url.rstrip('/')}/models/{model}:generateContent"
-    sys_parts, contents = [], []
-    for msg in messages:
-        role = msg.get("role", "user")
-        text = str(msg.get("content", "")).strip()
-        if not text:
-            continue
-        if role == "system":
-            sys_parts.append(text)
-        else:
-            contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
-    if not contents:
-        contents = [{"role": "user", "parts": [{"text": "مرحباً"}]}]
-    payload: dict = {"contents": contents, "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_tokens}}
-    if sys_parts:
-        payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
-    resp = requests.post(url, headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}, json=payload, timeout=45)
-    if resp.status_code in (401, 403):
-        resp = requests.post(url, params={"key": api_key}, headers={"Content-Type": "application/json"}, json=payload, timeout=45)
-    return resp
-
-
-def _extract_gemini_text(data: dict) -> str:
-    cands = data.get("candidates") or []
-    if not cands:
-        return ""
-    parts = cands[0].get("content", {}).get("parts", [])
-    return "".join(str(p.get("text", "")) for p in parts).strip()
-# --- نهاية الجزء 3 ---
 class AutoLLM:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cached_model: dict[str, str] = {}
         self._cooldown_until: dict[str, float] = {}
-        self.last_provider: str = "none"
-        self.last_model: str = "none"
-        self.last_error: str = ""
+        self.last_provider = "none"
+        self.last_model = "none"
+        self.last_error = ""
 
     def configured_providers(self) -> list[dict]:
         return [
@@ -317,6 +339,27 @@ class AutoLLM:
             if os.environ.get(p["env"], "").strip()
         ]
 
+    @staticmethod
+    def _call_gemini(base_url: str, api_key: str, model: str, messages: list[dict], max_tokens: int) -> requests.Response:
+        url = f"{base_url.rstrip('/')}/models/{model}:generateContent"
+        sys_parts, contents = [], []
+        for m in messages:
+            text = str(m.get("content", "")).strip()
+            if not text:
+                continue
+            if m.get("role") == "system":
+                sys_parts.append(text)
+            else:
+                contents.append({"role": "model" if m.get("role") == "assistant" else "user", "parts": [{"text": text}]})
+        payload: dict = {"contents": contents or [{"role": "user", "parts": [{"text": "مرحباً"}]}],
+                         "generationConfig": {"temperature": 0.35, "maxOutputTokens": max_tokens}}
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+        resp = requests.post(url, headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}, json=payload, timeout=45)
+        if resp.status_code in (401, 403):
+            resp = requests.post(url, params={"key": api_key}, headers={"Content-Type": "application/json"}, json=payload, timeout=45)
+        return resp
+
     def _try_provider(self, prov: dict, messages: list[dict], max_tokens: int) -> tuple[Optional[str], str]:
         name, ptype, base_url, api_key = prov["name"], prov["type"], prov["base_url"], prov["api_key"]
         with self._lock:
@@ -324,102 +367,80 @@ class AutoLLM:
                 return None, f"{name}: cooldown"
             cached = self._cached_model.get(name)
 
-        def _invoke(model_id: str) -> tuple[Optional[str], int, str]:
+        def _invoke(mid: str) -> tuple[Optional[str], int, str]:
             try:
                 if ptype == "gemini":
-                    resp = _call_gemini(base_url, api_key, model_id, messages, max_tokens)
-                    if resp.ok:
-                        text = _extract_gemini_text(resp.json())
-                        return (text, 200, "") if text else (None, 500, "empty response")
+                    r = self._call_gemini(base_url, api_key, mid, messages, max_tokens)
+                    if r.ok:
+                        cands = r.json().get("candidates") or []
+                        parts = cands[0].get("content", {}).get("parts", []) if cands else []
+                        txt = "".join(str(p.get("text", "")) for p in parts).strip()
+                        return (txt, 200, "") if txt else (None, 500, "empty")
                 else:
-                    resp = _call_openai(base_url, api_key, model_id, messages, max_tokens)
-                    if resp.ok:
-                        text = resp.json()["choices"][0]["message"]["content"].strip()
-                        return (text, 200, "") if text else (None, 500, "empty response")
-                return None, resp.status_code, resp.text[:220]
+                    r = requests.post(
+                        f"{base_url.rstrip('/')}/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json={"model": mid, "messages": messages, "temperature": 0.35, "max_tokens": max_tokens},
+                        timeout=45,
+                    )
+                    if r.ok:
+                        txt = r.json()["choices"][0]["message"]["content"].strip()
+                        return (txt, 200, "") if txt else (None, 500, "empty")
+                return None, r.status_code, r.text[:180]
             except Exception as exc:
-                return None, 0, str(exc)[:220]
+                return None, 0, str(exc)[:180]
 
         if cached:
-            text, status, err = _invoke(cached)
-            if text:
-                return text, ""
-            log.warning("[%s] cached '%s' failed (%s): %s", name, cached, status, err)
-            if status == 429:
+            txt, st, err = _invoke(cached)
+            if txt:
+                return txt, ""
+            if st == 429:
                 with self._lock:
                     self._cooldown_until[name] = time.time() + 60
-                return None, f"{name} 429 rate-limit"
-            if status in (401, 403):
-                return None, f"{name} {status} auth error"
+                return None, f"{name} 429"
+            if st in (401, 403):
+                return None, f"{name} {st}"
             with self._lock:
                 self._cached_model.pop(name, None)
 
-        candidates = (
-            _discover_gemini_models(base_url, api_key)
-            if ptype == "gemini"
-            else _discover_openai_models(base_url, api_key, name)
-        )
-        if not candidates:
-            return None, f"{name}: no models discovered"
-
-        last_err = f"{name}: all candidates failed"
-        for cand in candidates:
+        cands = _discover_gemini_models(base_url, api_key) if ptype == "gemini" else _discover_openai_models(base_url, api_key, name)
+        last_err = f"{name}: no models"
+        for cand in cands:
             if cand == cached:
                 continue
-            text, status, err = _invoke(cand)
-            if text:
+            txt, st, err = _invoke(cand)
+            if txt:
                 with self._lock:
                     self._cached_model[name] = cand
-                log.info("[%s] Auto-selected model: %s", name, cand)
-                return text, ""
-            last_err = f"{name}/{cand} ({status}): {err}"
-            log.warning("Candidate failed: %s", last_err)
-            if status == 429:
+                return txt, ""
+            last_err = f"{name}/{cand} ({st}): {err}"
+            if st == 429:
                 with self._lock:
                     self._cooldown_until[name] = time.time() + 60
-                return None, f"{name} 429 rate-limit"
-            if status in (401, 403):
-                return None, f"{name} {status} invalid key"
+                return None, f"{name} 429"
+            if st in (401, 403):
+                return None, f"{name} {st}"
         return None, last_err
 
-    def complete(self, messages: list[dict], max_tokens: int = 1600) -> Optional[str]:
-        providers = self.configured_providers()
-        if not providers:
-            self.last_error = "لا يوجد أي مفتاح ذكاء اصطناعي مضاف في Variables."
-            log.error(self.last_error)
+    def complete(self, prompt: str, max_tokens: int = 1400) -> Optional[str]:
+        provs = self.configured_providers()
+        if not provs:
+            self.last_error = "لا يوجد مفتاح AI مضاف في Variables."
             return None
-        errors = []
-        for prov in providers:
-            text, err = self._try_provider(prov, messages, max_tokens)
-            if text:
-                self.last_provider = prov["name"]
-                self.last_model = self._cached_model.get(prov["name"], "unknown")
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+        errs = []
+        for p in provs:
+            txt, err = self._try_provider(p, msgs, max_tokens)
+            if txt:
+                self.last_provider = p["name"]
+                self.last_model = self._cached_model.get(p["name"], "unknown")
                 self.last_error = ""
-                return text
-            errors.append(err)
-        self.last_error = " | ".join(errors)
-        log.error("All LLM providers failed: %s", self.last_error)
+                return txt
+            errs.append(err)
+        self.last_error = " | ".join(errs)
         return None
-
-    def transcribe_audio(self, audio_bytes: bytes) -> Optional[str]:
-        groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-        if not groq_key:
-            return None
-        for model in ("whisper-large-v3-turbo", "whisper-large-v3"):
-            try:
-                r = requests.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {groq_key}"},
-                    files={"file": ("voice.ogg", audio_bytes, "audio/ogg")},
-                    data={"model": model, "response_format": "text", "language": "ar"},
-                    timeout=60,
-                )
-                if r.ok and r.text.strip():
-                    return r.text.strip()
-            except Exception as exc:
-                log.warning("Whisper (%s) failed: %s", model, exc)
-        return None
-# --- نهاية الجزء 4 ---
+# === نهاية الجزء 3 ===
+# === بداية الجزء 4 ===
 def _headers(github: bool = False) -> dict[str, str]:
     h = {"User-Agent": random.choice(USER_AGENTS)}
     if github:
@@ -429,378 +450,654 @@ def _headers(github: bool = False) -> dict[str, str]:
     return h
 
 
-def fetch_rss_news(db: Database, limit: int = 6) -> list[dict]:
-    items, seen_urls = [], set()
-    for feed_url in RSS_FEEDS:
-        try:
-            r = requests.get(feed_url, headers=_headers(), timeout=HTTP_TIMEOUT)
-            if not r.ok:
+def _extract_tokens(text: str) -> list[str]:
+    raw = re.findall(r"[a-zA-Z0-9\u0600-\u06FF_-]{3,}", text.lower())
+    out = [t for t in raw if t not in STOP_WORDS and not t.isdigit()]
+    return list(dict.fromkeys(out))[:12]
+
+
+def _pref_score(db: Database, text: str) -> int:
+    prefs = db.get_prefs()
+    if not prefs:
+        return 0
+    return sum(prefs.get(tok, 0) for tok in _extract_tokens(text))
+
+
+def fetch_bounties(db: Database, limit: int = 3) -> list[dict]:
+    since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
+    results: list[dict] = []
+    try:
+        r = requests.get(
+            "https://api.github.com/search/issues",
+            headers=_headers(github=True),
+            params={
+                "q": f'is:issue is:open (label:bounty OR label:"💎 Bounty" OR "algora.io/bounties") created:>{since}',
+                "sort": "created",
+                "order": "desc",
+                "per_page": 20,
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        if not r.ok:
+            log.warning("Bounties search %s: %s", r.status_code, r.text[:160])
+            return []
+        for iss in r.json().get("items", []):
+            url = iss.get("html_url", "")
+            if not url or db.is_seen(url):
                 continue
-            for entry in feedparser.parse(r.content).entries[:6]:
-                link = (entry.get("link") or "").strip()
-                title = (entry.get("title") or "").strip()
-                summary = re.sub(r"<[^>]+>", " ", entry.get("summary", "") or "")
-                summary = re.sub(r"\s+", " ", summary).strip()[:300]
-                if not link or not title or link in seen_urls or not db.news_is_new(link):
-                    continue
-                seen_urls.add(link)
-                items.append({"title": title, "url": link, "summary": summary})
-        except Exception as exc:
-            log.warning("Skipping RSS %s: %s", feed_url, exc)
-    return items[:limit]
+            title = (iss.get("title") or "").strip()
+            body = (iss.get("body") or "")[:300]
+            labels = ", ".join(lb.get("name", "") for lb in iss.get("labels", []))
+            money = re.findall(r"\$\s?\d[\d,]*(?:\.\d+)?", f"{title} {labels} {body}")
+            reward = money[0] if money else "مكافأة مالية مفتوحة"
+            repo_name = "/".join(url.split("/")[3:5]) if "github.com/" in url else ""
+            summary = f"المكافأة: {reward} | المستودع: {repo_name} | الوسوم: {labels or 'bounty'}"
+            if _pref_score(db, f"{title} {summary}") <= -2:
+                continue
+            results.append({"kind": "bounty", "title": title, "url": url, "summary": summary, "meta": {"repo": repo_name, "reward": reward}})
+            if len(results) >= limit:
+                break
+    except Exception as exc:
+        log.warning("Bounties error: %s", exc)
+    return results
 
 
-def fetch_github_tools(db: Database, limit: int = 5) -> list[dict]:
-    since = (datetime.now(tz=timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")
-    tools: list[dict] = []
+def fetch_profit_projects(db: Database, limit: int = 3) -> list[dict]:
+    since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
+    results: list[dict] = []
+    # 1. Commercial-safe GitHub repos (MIT / Apache-2.0)
     try:
         r = requests.get(
             "https://api.github.com/search/repositories",
             headers=_headers(github=True),
-            params={"q": f"(ai OR llm OR agent OR rag) created:>{since} stars:>20", "sort": "stars", "order": "desc", "per_page": 20},
+            params={
+                "q": f"(saas OR dashboard OR ecommerce OR booking OR erp OR crm OR automation) (license:mit OR license:apache-2.0) stars:>60 pushed:>{since}",
+                "sort": "stars",
+                "order": "desc",
+                "per_page": 18,
+            },
             timeout=HTTP_TIMEOUT,
         )
-        r.raise_for_status()
-        for repo in r.json().get("items", []):
-            rid = int(repo["id"])
-            if not db.repo_is_new(rid):
-                continue
-            tools.append({
-                "id": rid,
-                "name": repo.get("full_name", ""),
-                "url": repo.get("html_url", ""),
-                "stars": repo.get("stargazers_count", 0),
-                "desc": (repo.get("description") or "No description")[:250],
-            })
-            if len(tools) >= limit:
-                break
-    except Exception as exc:
-        log.warning("GitHub tools fetch failed: %s", exc)
-    return tools
-
-
-def fetch_breaking_agents(db: Database, limit: int = 5) -> list[dict]:
-    since = (datetime.now(tz=timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
-    results, seen = [], set()
-    for q in BREAKING_GH_QUERIES:
-        try:
-            r = requests.get(
-                "https://api.github.com/search/repositories",
-                headers=_headers(github=True),
-                params={"q": f"{q} pushed:>{since}", "sort": "stars", "order": "desc", "per_page": 8},
-                timeout=HTTP_TIMEOUT,
-            )
-            if not r.ok:
-                continue
+        if r.ok:
             for repo in r.json().get("items", []):
                 url = repo.get("html_url", "")
-                if not url or url in seen or not db.news_is_new(url):
+                if not url or db.is_seen(url):
                     continue
-                seen.add(url)
-                results.append({
-                    "title": repo.get("full_name", ""),
-                    "url": url,
-                    "summary": f"Stars: {repo.get('stargazers_count', 0)} | {(repo.get('description') or '')[:220]}",
-                })
+                name = repo.get("full_name", "")
+                lic = (repo.get("license") or {}).get("spdx_id") or "MIT/Apache"
+                desc = (repo.get("description") or "مشروع مفتوح المصدر")[:200]
+                summary = f"⭐ {repo.get('stargazers_count', 0)} | الرخصة: {lic} | اللغة: {repo.get('language') or 'متعدد'}\n{desc}"
+                if _pref_score(db, f"{name} {desc}") <= -2:
+                    continue
+                results.append({"kind": "profit", "title": name, "url": url, "summary": summary, "meta": {"license": lic, "repo": name}})
+                if len(results) >= max(1, limit - 1):
+                    break
+    except Exception as exc:
+        log.warning("Profit GH error: %s", exc)
+
+    # 2. Hacker News Show HN (indie market gaps)
+    if len(results) < limit:
+        try:
+            ids = requests.get("https://hacker-news.firebaseio.com/v0/showstories.json", timeout=15).json()[:15]
+            for sid in ids:
                 if len(results) >= limit:
-                    return results
+                    break
+                item = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=10).json() or {}
+                url = item.get("url") or f"https://news.ycombinator.com/item?id={sid}"
+                score = int(item.get("score") or 0)
+                title = (item.get("title") or "").strip()
+                if score < 30 or not title or db.is_seen(url):
+                    continue
+                if _pref_score(db, title) <= -2:
+                    continue
+                summary = f"🔥 Show HN ({score} نقطة | {item.get('descendants', 0)} تعليق) — فكرة منتج مستقل عليها تفاعل حقيقي."
+                results.append({"kind": "profit", "title": title, "url": url, "summary": summary, "meta": {"source": "ShowHN", "score": score}})
         except Exception as exc:
-            log.warning("Breaking agents fetch failed (%s): %s", q, exc)
+            log.warning("ShowHN error: %s", exc)
+    return results
+# === نهاية الجزء 4 ===
+# === بداية الجزء 5 ===
+def fetch_skills_and_releases(db: Database, limit: int = 4) -> list[dict]:
+    results: list[dict] = []
+    # 1. Official tool releases
+    extra = [x.strip() for x in os.environ.get("WATCH_REPOS", "").split(",") if "/" in x]
+    for repo in DEFAULT_OFFICIAL_REPOS + extra:
+        try:
+            r = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", headers=_headers(github=True), timeout=15)
+            if not r.ok:
+                continue
+            rel = r.json()
+            tag = rel.get("tag_name") or rel.get("name") or ""
+            url = rel.get("html_url") or f"https://github.com/{repo}/releases"
+            key = f"rel:{repo}:{tag}"
+            if not tag or db.is_seen(key):
+                continue
+            notes = re.sub(r"\s+", " ", (rel.get("body") or "")).strip()[:220]
+            results.append({
+                "kind": "release",
+                "title": f"تحديث رسمي: {repo} ({tag})",
+                "url": url,
+                "summary": notes or "إصدار جديد جاهز للتحديث.",
+                "meta": {"repo": repo, "tag": tag, "seen_key": key},
+            })
+            if len(results) >= 2:
+                break
+        except Exception as exc:
+            log.warning("Release check error (%s): %s", repo, exc)
+
+    # 2. Rising MCP / SKILL.md / Coding Agent repos
+    since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
+    try:
+        r = requests.get(
+            "https://api.github.com/search/repositories",
+            headers=_headers(github=True),
+            params={
+                "q": f'("SKILL.md" OR "mcp-server" OR "claude-code" OR "agent-skills" OR "antigravity") stars:>40 pushed:>{since}',
+                "sort": "stars",
+                "order": "desc",
+                "per_page": 18,
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        if r.ok:
+            for repo in r.json().get("items", []):
+                if len(results) >= limit:
+                    break
+                url = repo.get("html_url", "")
+                if not url or db.is_seen(url):
+                    continue
+                name = repo.get("full_name", "")
+                desc = (repo.get("description") or "أداة أو مهارة للوكلاء")[:200]
+                if _pref_score(db, f"{name} {desc}") <= -2:
+                    continue
+                summary = f"⭐ {repo.get('stargazers_count', 0)} | {desc}"
+                results.append({"kind": "skill", "title": name, "url": url, "summary": summary, "meta": {"repo": name}})
+    except Exception as exc:
+        log.warning("Skills GH error: %s", exc)
     return results
 
 
-def fetch_arxiv_papers(db: Database, limit: int = 5) -> list[dict]:
-    papers: list[dict] = []
-    try:
-        r = requests.get(
-            ARXIV_API,
-            params={"search_query": "cat:cs.AI OR cat:cs.CL OR cat:cs.LG", "sortBy": "submittedDate", "sortOrder": "descending", "max_results": 15},
-            headers=_headers(),
-            timeout=HTTP_TIMEOUT,
-        )
-        r.raise_for_status()
-        root = ET.fromstring(r.text)
-        ns = {"a": "http://www.w3.org/2005/Atom"}
-        for entry in root.findall("a:entry", ns):
-            aid = (entry.findtext("a:id", "", ns) or "").strip()
-            title = re.sub(r"\s+", " ", (entry.findtext("a:title", "", ns) or "")).strip()
-            summary = re.sub(r"\s+", " ", (entry.findtext("a:summary", "", ns) or "")).strip()[:300]
-            if not aid or not title or not db.arxiv_is_new(aid):
-                continue
-            papers.append({"id": aid, "title": title, "url": aid, "summary": summary})
-            if len(papers) >= limit:
-                break
-    except Exception as exc:
-        log.warning("ArXiv fetch failed: %s", exc)
-    return papers
+def scan_new_free_apis(db: Database) -> list[dict]:
+    found: list[tuple[str, str]] = []
+    # OpenRouter free models (public endpoint)
+    for mid in _discover_openai_models("https://openrouter.ai/api/v1", os.environ.get("OPENROUTER_API_KEY", "").strip(), "openrouter"):
+        found.append(("OpenRouter", mid))
+    # Groq models
+    gkey = os.environ.get("GROQ_API_KEY", "").strip()
+    if gkey:
+        for mid in _discover_openai_models("https://api.groq.com/openai/v1", gkey, "groq"):
+            found.append(("Groq", mid))
+    # Gemini models
+    gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if gem_key:
+        for mid in _discover_gemini_models("https://generativelanguage.googleapis.com/v1beta", gem_key):
+            found.append(("Gemini", mid))
+
+    is_first = db.count_seen("free_api") == 0
+    new_items: list[dict] = []
+    for prov, mid in found:
+        key = f"free:{prov}:{mid}"
+        if db.is_seen(key):
+            continue
+        db.mark_seen(key, "free_api")
+        new_items.append({"provider": prov, "model": mid})
+    return new_items[:5] if is_first else new_items[:8]
 
 
-def fetch_hf_models(db: Database, limit: int = 5) -> list[dict]:
-    models: list[dict] = []
-    try:
-        r = requests.get(
-            HF_MODELS_API,
-            params={"sort": "likes7d", "direction": "-1", "limit": 20},
-            headers=_headers(),
-            timeout=HTTP_TIMEOUT,
-        )
-        r.raise_for_status()
-        for m in r.json():
-            mid = str(m.get("id", "")).strip()
-            if not mid or not db.model_is_new(mid):
-                continue
-            models.append({
-                "id": mid,
-                "url": f"https://huggingface.co/{mid}",
-                "likes": m.get("likes", 0),
-                "downloads": m.get("downloads", 0),
-                "pipeline": m.get("pipeline_tag") or "general",
-            })
-            if len(models) >= limit:
-                break
-    except Exception as exc:
-        log.warning("HuggingFace fetch failed: %s", exc)
-    return models
-# --- نهاية الجزء 5 ---
-def send_long_message(bot: telebot.TeleBot, target_chat: str | int, text: str) -> None:
+def _card_keyboard(item_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        InlineKeyboardButton("💰 كيف أربح؟", callback_data=f"a:p:{item_id}"),
+        InlineKeyboardButton("⚡ برومبت", callback_data=f"a:r:{item_id}"),
+        InlineKeyboardButton("🔍 فحص", callback_data=f"a:c:{item_id}"),
+    )
+    kb.add(
+        InlineKeyboardButton("📥 حفظ", callback_data=f"a:g:{item_id}"),
+        InlineKeyboardButton("👍 المزيد", callback_data=f"a:u:{item_id}"),
+        InlineKeyboardButton("👎 تجاهل", callback_data=f"a:d:{item_id}"),
+    )
+    return kb
+
+
+def get_owner_id(db: Database) -> Optional[int]:
+    env_id = os.environ.get("OWNER_ID", "").strip()
+    if env_id.isdigit():
+        return int(env_id)
+    saved = db.get_setting("owner_id")
+    return int(saved) if saved and saved.isdigit() else None
+
+
+def send_long(bot: telebot.TeleBot, chat_id: str | int, text: str, markup=None) -> None:
     text = text.strip()
     if not text:
         return
     chunks = []
     while len(text) > TELEGRAM_MSG_LIMIT:
-        split_at = text.rfind("\n", 0, TELEGRAM_MSG_LIMIT)
-        if split_at < 500:
-            split_at = TELEGRAM_MSG_LIMIT
-        chunks.append(text[:split_at].strip())
-        text = text[split_at:].strip()
+        idx = text.rfind("\n", 0, TELEGRAM_MSG_LIMIT)
+        idx = idx if idx > 400 else TELEGRAM_MSG_LIMIT
+        chunks.append(text[:idx].strip())
+        text = text[idx:].strip()
     if text:
         chunks.append(text)
-    for chunk in chunks:
-        bot.send_message(target_chat, chunk, disable_web_page_preview=True)
-        time.sleep(0.4)
+    for i, ch in enumerate(chunks):
+        bot.send_message(chat_id, ch, disable_web_page_preview=True, reply_markup=markup if i == len(chunks) - 1 else None)
+        time.sleep(0.35)
 
 
-def _publish_digest(
-    bot: telebot.TeleBot,
-    llm: AutoLLM,
-    trigger_chat: Optional[int],
-    header: str,
-    prompt: str,
-    count: int,
-    done_label: str,
-    mark_fn,
-) -> None:
-    target = CHAT_ID if CHAT_ID else trigger_chat
+def publish_cards(bot: telebot.TeleBot, db: Database, cards: list[dict], badge: str, trigger_chat: Optional[int] = None) -> None:
+    target = CHAT_ID if CHAT_ID else (trigger_chat or get_owner_id(db))
     if not target:
         return
-    summary = llm.complete([
-        {"role": "system", "content": SYSTEM_PROMPT_IRAQI},
-        {"role": "user", "content": prompt},
-    ])
-    if not summary:
+    if not cards:
         if trigger_chat:
-            bot.send_message(trigger_chat, f"⚠️ تعذّر التلخيص حالياً.\nالسبب: {llm.last_error[:300]}")
+            bot.send_message(trigger_chat, "ماكو عناصر جديدة حالياً (أو تم تخطيها حسب الفلتر المتعلّم).")
         return
+    sent = 0
+    for c in cards:
+        iid = db.save_item(c["kind"], c["title"], c["url"], c["summary"], c.get("meta", {}))
+        seen_key = c.get("meta", {}).get("seen_key") or c["url"]
+        db.mark_seen(seen_key, c["kind"])
+        msg_text = f"{badge}\n\n📌 {c['title']}\n{c['summary']}\n🔗 {c['url']}"
+        try:
+            bot.send_message(target, msg_text, disable_web_page_preview=True, reply_markup=_card_keyboard(iid))
+            sent += 1
+            time.sleep(0.5)
+        except Exception as exc:
+            log.error("Send card failed: %s", exc)
+    if trigger_chat:
+        bot.send_message(trigger_chat, f"✅ تم نشر {sent} بطاقة تفاعلية جديدة.")
+# === نهاية الجزء 5 ===
+# === بداية الجزء 6 ===
+def _fetch_github_audit_data(url: str) -> str:
+    m = re.search(r"github\.com/([^/]+)/([^/?#]+)", url)
+    if not m:
+        return ""
+    owner, repo = m.group(1), m.group(2).removesuffix(".git")
+    parts = []
     try:
-        send_long_message(bot, target, f"{header}\n\n{summary}")
-        mark_fn()
-        if trigger_chat:
-            bot.send_message(trigger_chat, f"✅ تم نشر {count} {done_label} في القناة بنجاح.")
+        r = requests.get(f"https://api.github.com/repos/{owner}/{repo}", headers=_headers(github=True), timeout=15)
+        if r.ok:
+            d = r.json()
+            lic = (d.get("license") or {}).get("spdx_id") or "غير محددة"
+            parts.append(
+                f"المستودع: {d.get('full_name')} | النجوم: {d.get('stargazers_count')} | "
+                f"الرخصة: {lic} | آخر تحديث: {(d.get('pushed_at') or '')[:10]} | اللغة: {d.get('language')}"
+            )
+    except Exception:
+        pass
+    for path in ("readme", "contents/SKILL.md", "contents/package.json", "contents/requirements.txt"):
+        try:
+            r = requests.get(f"https://api.github.com/repos/{owner}/{repo}/{path}", headers=_headers(github=True), timeout=12)
+            if r.ok and r.json().get("content"):
+                raw = base64.b64decode(r.json()["content"]).decode("utf-8", errors="ignore")
+                parts.append(f"--- {path} ---\n{raw[:1800]}")
+        except Exception:
+            continue
+    return "\n\n".join(parts)[:5500]
+
+
+def _save_to_github_repo(item: dict) -> tuple[bool, str]:
+    if not GITHUB_TOKEN or not GITHUB_SAVE_REPO:
+        return False, "حُفظ في الخزنة المحلية ✅ (للمزامنة مع مستودعك أضف GITHUB_TOKEN و GITHUB_SAVE_REPO في Railway)."
+    api_url = f"https://api.github.com/repos/{GITHUB_SAVE_REPO}/contents/SAVED_OPPORTUNITIES.md"
+    headers = _headers(github=True)
+    sha, existing = None, "# الفرص والأدوات المحفوظة\n\n"
+    try:
+        r = requests.get(api_url, headers=headers, timeout=15)
+        if r.ok:
+            sha = r.json().get("sha")
+            existing = base64.b64decode(r.json()["content"]).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    entry = f"- **{item['title']}** ({item['kind']}) — {datetime.now(tz=timezone.utc).strftime('%Y-%m-%d')}\n  - {item['url']}\n  - {item['summary'].splitlines()[0]}\n\n"
+    payload = {
+        "message": f"Save opportunity: {item['title'][:50]}",
+        "content": base64.b64encode((existing + entry).encode("utf-8")).decode("ascii"),
+    }
+    if sha:
+        payload["sha"] = sha
+    try:
+        put = requests.put(api_url, headers=headers, json=payload, timeout=20)
+        if put.ok:
+            return True, f"✅ تم الحفظ في مستودعك ({GITHUB_SAVE_REPO}) وفي الخزنة المحلية."
+        return False, f"⚠️ حُفظ محلياً فقط (خطأ GitHub: {put.status_code})."
     except Exception as exc:
-        log.error("Publish failed: %s", exc)
-        if trigger_chat:
-            bot.send_message(trigger_chat, f"❌ فشل النشر في القناة ({target}): {exc}")
+        return False, f"⚠️ حُفظ محلياً فقط ({exc})."
 
 
-def publish_news(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger_chat: Optional[int] = None) -> None:
-    items = fetch_rss_news(db, limit=6)
-    if not items:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو أخبار جديدة حالياً (كل الأخبار الحديثة منشورة مسبقاً).")
+def run_button_action(bot: telebot.TeleBot, db: Database, llm: AutoLLM, action: str, item_id: int, owner_chat: int) -> None:
+    item = db.get_item(item_id)
+    if not item:
+        bot.send_message(owner_chat, "⚠️ هذا العنصر غير موجود في قاعدة البيانات.")
         return
-    raw = "\n\n".join(f"- العنوان: {i['title']}\n  الملخص: {i['summary']}\n  الرابط: {i['url']}" for i in items)
-    prompt = "لخّص هذه الأخبار التقنية بنشرة مرتبة باللهجة العراقية لقناة ذكاء اصطناعي: عنوان جذاب + سطرين شرح + الرابط الأصلي.\n\n" + raw
-    _publish_digest(
-        bot, llm, trigger_chat, "📰 نشرة أخبار الذكاء الاصطناعي", prompt, len(items), "أخبار جديدة",
-        lambda: [db.news_mark(i["url"], i["url"], i["title"]) for i in items],
-    )
 
-
-def publish_tools(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger_chat: Optional[int] = None) -> None:
-    tools = fetch_github_tools(db, limit=5)
-    if not tools:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو أدوات GitHub جديدة حالياً.")
+    if action == "g":
+        db.add_vault(f"#{item['kind']}", f"{item['title']}\n{item['url']}\n{item['summary']}")
+        _, status_msg = _save_to_github_repo(item)
+        bot.send_message(owner_chat, status_msg)
         return
-    raw = "\n\n".join(f"- الأداة: {t['name']} (⭐ {t['stars']})\n  الوصف: {t['desc']}\n  الرابط: {t['url']}" for t in tools)
-    prompt = "قدّم هذه الأدوات من GitHub باللهجة العراقية: اسم الأداة، النجوم، بشنو تفيد بسطرين، والرابط الأصلي.\n\n" + raw
-    _publish_digest(
-        bot, llm, trigger_chat, "🛠️ أدوات ومشاريع GitHub جديدة", prompt, len(tools), "أدوات جديدة",
-        lambda: [db.repo_mark(t["id"], t["name"]) for t in tools],
-    )
 
-
-def publish_breaking(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger_chat: Optional[int] = None) -> None:
-    items = fetch_breaking_agents(db, limit=5)
-    if not items:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو تحديثات جديدة لوكلاء الذكاء الاصطناعي حالياً.")
+    if action == "p":
+        prompt = (
+            f"حلّل هذا المشروع/الفرصة من زاوية تحقيق الربح العملي باللهجة العراقية:\n"
+            f"العنوان: {item['title']}\nالرابط: {item['url']}\nالتفاصيل: {item['summary']}\n\n"
+            "أعطني باختصار:\n1) 3 طرق عملية للربح منه (أداة ويب، بيع نظام جاهز، أو اشتراك).\n"
+            "2) هل يعمل على استضافة مشتركة عادية أم يحتاج VPS؟\n3) هل يستحق استثمار وقتك أم لا (تقييم من 10)؟"
+        )
+        ans = llm.complete(prompt)
+        out = f"💰 تحليل الربحية — {item['title']}\n\n{ans}" if ans else f"⚠️ تعذّر التحليل: {llm.last_error[:200]}"
+        send_long(bot, owner_chat, out)
         return
-    raw = "\n\n".join(f"- {i['title']}\n  {i['summary']}\n  الرابط: {i['url']}" for i in items)
-    prompt = "اكتب نشرة عاجلة ومختصرة باللهجة العراقية عن أحدث تطورات AI Agents مع الرابط الأصلي لكل مشروع.\n\n" + raw
-    _publish_digest(
-        bot, llm, trigger_chat, "🚨 أحدث تطورات AI Agents", prompt, len(items), "تحديثات",
-        lambda: [db.news_mark(i["url"], i["url"], i["title"]) for i in items],
-    )
 
-
-def publish_papers(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger_chat: Optional[int] = None) -> None:
-    papers = fetch_arxiv_papers(db, limit=5)
-    if not papers:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو أوراق بحثية جديدة حالياً.")
+    if action == "r":
+        prompt = (
+            f"حوّل هذه الفكرة/الأداة إلى برومبت هندسي صارم وجاهز للنسخ واللصق في Antigravity أو Claude Code "
+            f"لبناء نسخة محسّنة ومعرّبة منها بأقل تكلفة استضافة:\n"
+            f"العنوان: {item['title']}\nالرابط: {item['url']}\nالتفاصيل: {item['summary']}\n\n"
+            "اكتب البرومبت مباشرة بشكل منظم (الهدف، المعمارية، المتطلبات الأساسية، معايير الجودة)."
+        )
+        ans = llm.complete(prompt)
+        out = f"⚡ برومبت جاهز لـ Antigravity / Claude Code\n\n{ans}" if ans else f"⚠️ تعذّر التوليد: {llm.last_error[:200]}"
+        send_long(bot, owner_chat, out)
         return
-    raw = "\n\n".join(f"- {p['title']}\n  {p['summary']}\n  الرابط: {p['url']}" for p in papers)
-    prompt = "لخّص هذه الأوراق البحثية من ArXiv باللهجة العراقية: الفكرة الأساسية وأهميتها بسطرين مع الرابط.\n\n" + raw
-    _publish_digest(
-        bot, llm, trigger_chat, "📚 أحدث أوراق أبحاث الذكاء الاصطناعي (ArXiv)", prompt, len(papers), "أوراق بحثية",
-        lambda: [db.arxiv_mark(p["id"], p["title"]) for p in papers],
-    )
+
+    if action == "c":
+        gh_data = _fetch_github_audit_data(item["url"])
+        prompt = (
+            f"افحص هذا المشروع أمنياً وقانونياً وتقنياً بناءً على البيانات الفعلية التالية:\n"
+            f"العنوان: {item['title']}\nالرابط: {item['url']}\n"
+            f"البيانات المستخرجة:\n{gh_data or item['summary']}\n\n"
+            "أجب بـ 4 نقاط محددة:\n1) الرخصة التجارية: هل يجوز تعديله والربح منه قانونياً؟\n"
+            "2) الأمان: هل فيه أوامر خطرة أو مشبوهة (خصوصاً في SKILL.md أو السكربتات)؟\n"
+            "3) حالة المشروع: حي ومحدّث أم مهجور؟\n4) طريقة التشغيل أو أمر التثبيت إن وُجد."
+        )
+        ans = llm.complete(prompt)
+        out = f"🔍 تقرير الفحص — {item['title']}\n\n{ans}" if ans else f"⚠️ تعذّر الفحص: {llm.last_error[:200]}"
+        send_long(bot, owner_chat, out)
+# === نهاية الجزء 6 ===
+# === بداية الجزء 7 ===
+def _fetch_clean_page(url: str) -> tuple[Optional[str], Optional[str]]:
+    try:
+        r = requests.get(url, headers=_headers(), timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        raw = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", r.text)
+        raw = re.sub(r"(?s)<[^>]+>", "\n", raw)
+        raw = html.unescape(raw)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw.splitlines()]
+        clean = "\n".join(ln for ln in lines if len(ln) > 2)
+        h = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        return h, clean
+    except Exception as exc:
+        log.warning("Watch page fetch error (%s): %s", url, exc)
+        return None, None
 
 
-def publish_models(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger_chat: Optional[int] = None) -> None:
-    models = fetch_hf_models(db, limit=5)
-    if not models:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو نماذج HuggingFace جديدة حالياً.")
+def check_watched_pages(bot: telebot.TeleBot, db: Database) -> None:
+    owner = get_owner_id(db)
+    if not owner:
         return
-    raw = "\n\n".join(f"- {m['id']} ({m['pipeline']} | 👍 {m['likes']} | ⬇️ {m['downloads']})\n  الرابط: {m['url']}" for m in models)
-    prompt = "قدّم هذه النماذج الرائجة على HuggingFace باللهجة العراقية بشكل مرتب ومختصر مع الرابط لكل نموذج.\n\n" + raw
-    _publish_digest(
-        bot, llm, trigger_chat, "🤗 أحدث نماذج HuggingFace الرائجة", prompt, len(models), "نماذج",
-        lambda: [db.model_mark(m["id"]) for m in models],
-    )
-# --- نهاية الجزء 6 ---
+    for page in db.list_pages():
+        new_h, new_text = _fetch_clean_page(page["url"])
+        if not new_h or not new_text or new_h == page["last_hash"]:
+            continue
+        old_lines = (page["last_text"] or "").splitlines()
+        new_lines = new_text.splitlines()
+        added = [
+            ln[2:].strip()
+            for ln in difflib.ndiff(old_lines, new_lines)
+            if ln.startswith("+ ") and len(ln.strip()) > 5
+        ]
+        db.update_page(page["id"], new_h, new_text)
+        if added:
+            snippet = "\n".join(f"• {ln[:160]}" for ln in added[:10])
+            send_long(
+                bot, owner,
+                f"🔔 تغيّر جديد في الصفحة المراقَبة: {page['name']}\n🔗 {page['url']}\n\nأبرز التغييرات:\n{snippet}",
+            )
+
+
+def _auto_tag(text: str) -> str:
+    low = text.lower()
+    if any(k in low for k in ("skill.md", "mcp", "claude", "antigravity")):
+        return "#مهارة"
+    if any(k in low for k in ("bounty", "algora", "$", "ربح", "مشروع", "فكرة")):
+        return "#فكرة_ربح"
+    if "github.com/" in low:
+        return "#أداة"
+    if "http://" in low or "https://" in low:
+        return "#رابط"
+    return "#ملاحظة"
+
+
+def job_bounties(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_bounties(db, 3), "💎 مكافأة برمجية مدفوعة (Bounty)", trigger)
+
+
+def job_profit(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_profit_projects(db, 3), "🚀 فرصة مشروع قابل للربح", trigger)
+
+
+def job_skills(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_skills_and_releases(db, 4), "⚡ مهارة / أداة / تحديث رسمي", trigger)
+
+
+def job_free_apis(bot, db, trigger=None):
+    new_models = scan_new_free_apis(db)
+    target = CHAT_ID if CHAT_ID else (trigger or get_owner_id(db))
+    if not target:
+        return
+    if not new_models:
+        if trigger:
+            bot.send_message(trigger, "ماكو موديلات مجانية جديدة ظهرت منذ آخر فحص.")
+        return
+    lines = "\n".join(f"• [{m['provider']}] `{m['model']}`" for m in new_models)
+    send_long(bot, target, f"🆓 موديلات API مجانية جديدة مكتشفة الآن:\n\n{lines}")
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر {len(new_models)} موديلات مجانية جديدة.")
+
+
 def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
+    def _allowed(msg) -> bool:
+        owner = get_owner_id(db)
+        return owner is not None and msg.from_user and msg.from_user.id == owner
+
     @bot.message_handler(commands=["start", "help"])
     def cmd_start(msg):
+        uid = msg.from_user.id
+        owner = get_owner_id(db)
+        if owner is None:
+            db.set_setting("owner_id", str(uid))
+            owner = uid
+            bot.reply_to(msg, f"🔒 تم قفل البوت لحسابك الشخصي فقط (ID: {uid}).")
+        elif uid != owner:
+            return
         bot.reply_to(
             msg,
-            "🚀 أهلاً بك! البوت شغّال ومستعد.\n\n"
-            "• /sendnews — آخر أخبار الذكاء الاصطناعي\n"
-            "• /sendtools — أحدث أدوات GitHub\n"
-            "• /breaking — أحدث تطورات AI Agents\n"
-            "• /papers — أحدث أوراق ArXiv\n"
-            "• /models — أبرز نماذج HuggingFace\n"
-            "• /status — حالة البوت والموديل الشغّال\n"
-            "• /clear — مسح ذاكرة المحادثة\n\n"
-            "تقدر ترسل أي سؤال مباشر، ملف PDF، أو رسالة صوتية.",
+            "🚀 محرك الفرص والتنفيذ الشخصي جاهز!\n\n"
+            "📡 الرادارات:\n"
+            "• /bounties — مكافآت برمجية مدفوعة\n"
+            "• /profit — مشاريع مفتوحة للربح وفجوات السوق\n"
+            "• /skills — مهارات MCP وSKILL.md والتحديثات الرسمية\n"
+            "• /free_apis — فحص الموديلات المجانية الجديدة\n\n"
+            "🛠️ أدواتك اليومية (صفر استهلاك AI):\n"
+            "• /watch_page <الرابط> [الاسم] — مراقبة تغيّرات أي صفحة\n"
+            "• /pages — عرض الصفحات المراقَبة\n"
+            "• /unwatch <رقم> — إيقاف مراقبة صفحة\n"
+            "• /find <كلمة> — البحث في خزنتك الشخصية\n"
+            "• /vault — آخر المحفوظات في خزنتك\n"
+            "• /prefs — عرض أو تصفير الفلتر المتعلّم\n"
+            "• /status — حالة البوت والموديل الشغّال\n\n"
+            "💡 حوّل (Forward) أي رسالة أو رابط هنا لحفظه وتصنيفه تلقائياً.",
         )
 
     @bot.message_handler(commands=["status"])
     def cmd_status(msg):
+        if not _allowed(msg):
+            return
         s = db.stats()
         provs = ", ".join(p["name"] for p in llm.configured_providers()) or "لا يوجد"
         txt = (
-            "📊 حالة البوت:\n"
-            f"• القناة (CHAT_ID): {CHAT_ID or 'غير محدد'}\n"
-            f"• المزودون: {provs}\n"
-            f"• آخر مزود ناجح: {llm.last_provider}\n"
-            f"• الموديل المكتشف: {llm.last_model}\n"
-            f"• المحفوظ: أخبار {s['published_news_hashes']} | أدوات {s['notified_github_tools']} | "
-            f"أبحاث {s['notified_arxiv']} | نماذج {s['notified_models']}"
+            "📊 حالة البوت الشخصي:\n"
+            f"• المالك المقفل: {get_owner_id(db)}\n"
+            f"• القناة (CHAT_ID): {CHAT_ID or 'الخاص فقط'}\n"
+            f"• مزودو الذكاء: {provs}\n"
+            f"• آخر موديل ناجح: {llm.last_provider} / {llm.last_model}\n"
+            f"• الإحصائيات: بطاقات ({s['items']}) | الخزنة ({s['vault']}) | صفحات مراقَبة ({s['pages']}) | كلمات الفلتر ({s['prefs']})"
         )
         if llm.last_error:
-            txt += f"\n• آخر خطأ: {llm.last_error[:300]}"
+            txt += f"\n• آخر خطأ: {llm.last_error[:220]}"
         bot.reply_to(msg, txt)
+# === نهاية الجزء 7 ===
+# === بداية الجزء 8 ===
+    @bot.message_handler(commands=["bounties"])
+    def cmd_bounties(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "💎 جاري البحث عن مكافآت برمجية مدفوعة...")
+        threading.Thread(target=job_bounties, args=(bot, db, msg.chat.id), daemon=True).start()
 
-    @bot.message_handler(commands=["sendnews"])
-    def cmd_news(msg):
-        bot.reply_to(msg, "⏳ جاري جمع وتلخيص الأخبار...")
-        threading.Thread(target=publish_news, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+    @bot.message_handler(commands=["profit"])
+    def cmd_profit(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🚀 جاري البحث عن مشاريع تجارية وفرص ربح...")
+        threading.Thread(target=job_profit, args=(bot, db, msg.chat.id), daemon=True).start()
 
-    @bot.message_handler(commands=["sendtools"])
-    def cmd_tools(msg):
-        bot.reply_to(msg, "⏳ جاري البحث عن أحدث أدوات GitHub...")
-        threading.Thread(target=publish_tools, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+    @bot.message_handler(commands=["skills"])
+    def cmd_skills(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "⚡ جاري فحص المهارات والتحديثات الرسمية...")
+        threading.Thread(target=job_skills, args=(bot, db, msg.chat.id), daemon=True).start()
 
-    @bot.message_handler(commands=["breaking"])
-    def cmd_breaking(msg):
-        bot.reply_to(msg, "🚨 جاري جمع آخر تطورات AI Agents...")
-        threading.Thread(target=publish_breaking, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+    @bot.message_handler(commands=["free_apis"])
+    def cmd_free_apis(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🆓 جاري فحص قوائم الموديلات المجانية الحية...")
+        threading.Thread(target=job_free_apis, args=(bot, db, msg.chat.id), daemon=True).start()
 
-    @bot.message_handler(commands=["papers"])
-    def cmd_papers(msg):
-        bot.reply_to(msg, "⏳ جاري جلب أحدث أوراق ArXiv...")
-        threading.Thread(target=publish_papers, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+    @bot.message_handler(commands=["watch_page"])
+    def cmd_watch_page(msg):
+        if not _allowed(msg):
+            return
+        parts = msg.text.split(maxsplit=2)
+        if len(parts) < 2 or not parts[1].startswith(("http://", "https://")):
+            bot.reply_to(msg, "الاستخدام:\n/watch_page https://example.com اسم الصفحة")
+            return
+        url = parts[1].strip()
+        name = parts[2].strip() if len(parts) > 2 else url[:40]
+        h, text = _fetch_clean_page(url)
+        if not h:
+            bot.reply_to(msg, "❌ ما كدرت أفتح الصفحة، تأكد من الرابط.")
+            return
+        pid = db.add_page(name, url, h, text)
+        bot.reply_to(msg, f"👁️ تمت إضافة الصفحة للمراقبة (رقم {pid}): {name}\nسيصلك تنبيه فوري عند أي تغيير.")
 
-    @bot.message_handler(commands=["models"])
-    def cmd_models(msg):
-        bot.reply_to(msg, "⏳ جاري جلب أحدث نماذج HuggingFace...")
-        threading.Thread(target=publish_models, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+    @bot.message_handler(commands=["pages"])
+    def cmd_pages(msg):
+        if not _allowed(msg):
+            return
+        pages = db.list_pages()
+        if not pages:
+            bot.reply_to(msg, "لا توجد صفحات مراقَبة حالياً.")
+            return
+        lines = "\n".join(f"{p['id']}. {p['name']}\n   {p['url']}" for p in pages)
+        send_long(bot, msg.chat.id, f"👁️ الصفحات المراقَبة:\n\n{lines}\n\nللحذف أرسل: /unwatch الرقم")
 
-    @bot.message_handler(commands=["clear"])
-    def cmd_clear(msg):
-        USER_MEMORY.pop(msg.chat.id, None)
-        bot.reply_to(msg, "🧹 تم مسح ذاكرة المحادثة.")
+    @bot.message_handler(commands=["unwatch"])
+    def cmd_unwatch(msg):
+        if not _allowed(msg):
+            return
+        parts = msg.text.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            bot.reply_to(msg, "أرسل رقم الصفحة، مثال: /unwatch 1")
+            return
+        ok = db.del_page(int(parts[1]))
+        bot.reply_to(msg, "✅ تم إيقاف مراقبة الصفحة." if ok else "⚠️ الرقم غير موجود.")
 
-    @bot.message_handler(content_types=["voice"])
-    def handle_voice(msg):
-        bot.reply_to(msg, "🎙️ جاري تفريغ الصوت...")
+    @bot.message_handler(commands=["find"])
+    def cmd_find(msg):
+        if not _allowed(msg):
+            return
+        q = msg.text.partition(" ")[2].strip()
+        if not q:
+            bot.reply_to(msg, "اكتب كلمة البحث، مثال: /find استضافة")
+            return
+        rows = db.search_vault(q)
+        if not rows:
+            bot.reply_to(msg, f"ما لقيت شي يطابق: {q}")
+            return
+        out = "\n\n".join(f"[{r['id']}] {r['tag']} ({r['at']})\n{r['content'][:350]}" for r in rows)
+        send_long(bot, msg.chat.id, f"🔎 نتائج البحث عن ({q}):\n\n{out}")
+
+    @bot.message_handler(commands=["vault"])
+    def cmd_vault(msg):
+        if not _allowed(msg):
+            return
+        rows = db.recent_vault(8)
+        if not rows:
+            bot.reply_to(msg, "خزنتك فارغة حالياً. حوّل أي رسالة أو رابط هنا ليُحفظ تلقائياً.")
+            return
+        out = "\n\n".join(f"[{r['id']}] {r['tag']} ({r['at']})\n{r['content'][:250]}" for r in rows)
+        send_long(bot, msg.chat.id, f"🗂️ آخر المحفوظات في خزنتك:\n\n{out}")
+
+    @bot.message_handler(commands=["prefs"])
+    def cmd_prefs(msg):
+        if not _allowed(msg):
+            return
+        if "reset" in msg.text.lower():
+            db.clear_prefs()
+            bot.reply_to(msg, "🧹 تم تصفير تفضيلات الفلتر المتعلّم.")
+            return
+        prefs = db.get_prefs()
+        if not prefs:
+            bot.reply_to(msg, "الفلتر المتعلّم ما زال فارغاً. اضغط 👍 أو 👎 تحت البطاقات لتدريبه.")
+            return
+        likes = [k for k, v in sorted(prefs.items(), key=lambda x: -x[1]) if v > 0][:10]
+        dislikes = [k for k, v in sorted(prefs.items(), key=lambda x: x[1]) if v < 0][:10]
+        bot.reply_to(
+            msg,
+            f"🧠 الفلتر المتعلّم:\n• تفضّل: {', '.join(likes) or 'لا يوجد'}\n"
+            f"• تتجاهل: {', '.join(dislikes) or 'لا يوجد'}\n\nلتصفير الفلتر أرسل: /prefs reset",
+        )
+
+    @bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("a:"))
+    def handle_cb(call):
+        owner = get_owner_id(db)
+        if owner is None or call.from_user.id != owner:
+            bot.answer_callback_query(call.id, "هذا البوت خاص بمالكه فقط.", show_alert=True)
+            return
         try:
-            info = bot.get_file(msg.voice.file_id)
-            transcript = llm.transcribe_audio(bot.download_file(info.file_path))
-            if not transcript:
-                bot.reply_to(msg, "⚠️ ما كدرت أفرغ الصوت (تأكد من GROQ_API_KEY).")
-                return
-            reply = llm.complete([
-                {"role": "system", "content": SYSTEM_PROMPT_IRAQI},
-                {"role": "user", "content": transcript},
-            ])
-            if reply:
-                send_long_message(bot, msg.chat.id, f"📝 النص: {transcript}\n\n💡 الجواب:\n{reply}")
-            else:
-                bot.reply_to(msg, f"📝 النص: {transcript}\n\n⚠️ خطأ: {llm.last_error[:200]}")
-        except Exception as exc:
-            bot.reply_to(msg, f"❌ خطأ بمعالجة الصوت: {exc}")
+            _, act, raw_id = call.data.split(":")
+            item_id = int(raw_id)
+        except Exception:
+            bot.answer_callback_query(call.id, "بيانات غير صالحة.")
+            return
+        if act in ("u", "d"):
+            item = db.get_item(item_id)
+            if item:
+                tokens = _extract_tokens(f"{item['title']} {item['summary']}")
+                db.update_pref(tokens, 1 if act == "u" else -1)
+            bot.answer_callback_query(call.id, "👍 سأركز على هذا النوع أكثر!" if act == "u" else "👎 سيتم تجاهل هذا النوع مستقبلاً.")
+            return
+        bot.answer_callback_query(call.id, "⏳ جاري التنفيذ، النتيجة ستصلك على الخاص...")
+        threading.Thread(target=run_button_action, args=(bot, db, llm, act, item_id, owner), daemon=True).start()
 
-    @bot.message_handler(content_types=["document"])
-    def handle_pdf(msg):
-        doc = msg.document
-        if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
+    @bot.message_handler(func=lambda m: bool(m.text or m.caption) and not (m.text or "").startswith("/"))
+    def handle_capture(msg):
+        if not _allowed(msg):
             return
-        if PyPDF2 is None:
-            bot.reply_to(msg, "⚠️ مكتبة PyPDF2 غير مثبتة.")
-            return
-        bot.reply_to(msg, "📄 جاري قراءة وتلخيص ملف PDF...")
-        try:
-            raw = bot.download_file(bot.get_file(doc.file_id).file_path)
-            reader = PyPDF2.PdfReader(io.BytesIO(raw))
-            extracted = "\n".join((p.extract_text() or "") for p in reader.pages[:15]).strip()
-            if not extracted:
-                bot.reply_to(msg, "⚠️ الملف ما يحتوي نص قابل للاستخراج.")
-                return
-            reply = llm.complete([
-                {"role": "system", "content": SYSTEM_PROMPT_IRAQI},
-                {"role": "user", "content": f"لخّص هذا المستند بنقاط واضحة باللهجة العراقية:\n\n{extracted[:12000]}"},
-            ])
-            send_long_message(bot, msg.chat.id, reply) if reply else bot.reply_to(msg, f"⚠️ {llm.last_error[:200]}")
-        except Exception as exc:
-            bot.reply_to(msg, f"❌ خطأ بقراءة الملف: {exc}")
-
-    @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
-    def handle_chat(msg):
-        uid = msg.chat.id
-        history = USER_MEMORY.setdefault(uid, [])
-        history.append({"role": "user", "content": msg.text.strip()})
-        if len(history) > 10:
-            history[:] = history[-10:]
-        reply = llm.complete([{"role": "system", "content": SYSTEM_PROMPT_IRAQI}, *history])
-        if not reply:
-            bot.reply_to(msg, f"⚠️ تعذّر الرد حالياً.\nالسبب: {llm.last_error[:250]}")
-            return
-        history.append({"role": "assistant", "content": reply})
-        send_long_message(bot, uid, reply)
+        content = (msg.text or msg.caption or "").strip()
+        tag = _auto_tag(content)
+        vid = db.add_vault(tag, content)
+        m_gh = re.search(r"https?://github\.com/[^\s]+", content)
+        if m_gh:
+            url = m_gh.group(0).rstrip(".,)")
+            iid = db.save_item("manual", url.removeprefix("https://github.com/"), url, content[:250], {})
+            bot.reply_to(msg, f"📥 حُفظ في الخزنة برقم #{vid} ({tag}). اختر إجراءً فورياً للرابط:", reply_markup=_card_keyboard(iid))
+        else:
+            bot.reply_to(msg, f"📥 حُفظ في خزنتك برقم #{vid} تحت وسم {tag}.")
 
 
 def main() -> None:
@@ -814,37 +1111,36 @@ def main() -> None:
 
     try:
         bot.remove_webhook()
-    except Exception as exc:
-        log.warning("remove_webhook warning: %s", exc)
-
-    try:
         bot.set_my_commands([
-            BotCommand("start", "تشغيل البوت وعرض الأوامر"),
-            BotCommand("sendnews", "نشر آخر أخبار الذكاء الاصطناعي"),
-            BotCommand("sendtools", "نشر أحدث أدوات GitHub"),
-            BotCommand("breaking", "أحدث تطورات AI Agents"),
-            BotCommand("papers", "أحدث أوراق ArXiv"),
-            BotCommand("models", "أبرز نماذج HuggingFace"),
-            BotCommand("status", "حالة البوت والموديل الشغّال"),
-            BotCommand("clear", "مسح ذاكرة المحادثة"),
+            BotCommand("start", "تفعيل البوت وعرض الأوامر"),
+            BotCommand("bounties", "مكافآت برمجية مدفوعة"),
+            BotCommand("profit", "مشاريع مفتوحة للربح"),
+            BotCommand("skills", "مهارات MCP وتحديثات رسمية"),
+            BotCommand("free_apis", "الموديلات المجانية الجديدة"),
+            BotCommand("watch_page", "مراقبة تغيّرات صفحة ويب"),
+            BotCommand("pages", "الصفحات المراقَبة"),
+            BotCommand("find", "بحث في خزنتك الشخصية"),
+            BotCommand("vault", "آخر محفوظات خزنتك"),
+            BotCommand("prefs", "الفلتر المتعلّم"),
+            BotCommand("status", "حالة البوت"),
         ])
     except Exception as exc:
-        log.warning("set_my_commands warning: %s", exc)
+        log.warning("Setup warning: %s", exc)
 
     register_handlers(bot, db, llm)
 
     scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler.add_job(publish_news, "interval", hours=4, args=[bot, db, llm, None], id="auto_news")
-    scheduler.add_job(publish_tools, "interval", hours=8, args=[bot, db, llm, None], id="auto_tools")
-    scheduler.add_job(publish_breaking, "interval", hours=12, args=[bot, db, llm, None], id="auto_breaking")
-    scheduler.add_job(publish_papers, "interval", hours=24, args=[bot, db, llm, None], id="auto_papers")
-    scheduler.add_job(publish_models, "interval", hours=24, args=[bot, db, llm, None], id="auto_models")
+    scheduler.add_job(job_bounties, "interval", hours=12, args=[bot, db, None], id="bounties")
+    scheduler.add_job(job_profit, "interval", hours=24, args=[bot, db, None], id="profit")
+    scheduler.add_job(job_skills, "interval", hours=12, args=[bot, db, None], id="skills")
+    scheduler.add_job(job_free_apis, "interval", hours=24, args=[bot, db, None], id="free_apis")
+    scheduler.add_job(check_watched_pages, "interval", minutes=30, args=[bot, db], id="pages")
     scheduler.start()
 
-    log.info("Bot started | CHAT_ID=%s | Providers=%s", CHAT_ID or "NONE", [p["name"] for p in llm.configured_providers()])
+    log.info("Personal Ops Bot running | CHAT_ID=%s | Owner=%s", CHAT_ID or "DM", get_owner_id(db))
     bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=True)
 
 
 if __name__ == "__main__":
     main()
-# --- نهاية الكود ---
+# === نهاية الجزء 8 ===
