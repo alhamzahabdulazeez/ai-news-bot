@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -46,15 +47,28 @@ DEFAULT_OFFICIAL_REPOS = [
     "n8n-io/n8n",
 ]
 
+DAILY_AI_FEEDS = [
+    "https://openai.com/news/rss.xml",
+    "https://deepmind.google/blog/rss.xml",
+    "https://blog.google/technology/ai/rss/",
+    "https://huggingface.co/blog/feed.xml",
+    "https://techcrunch.com/category/artificial-intelligence/feed/",
+    "https://www.marktechpost.com/feed/",
+    "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+]
+
+CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+PRODUCTHUNT_FEED = "https://www.producthunt.com/feed"
+
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
 ]
 
 SYSTEM_PROMPT = (
     "أنت مستشار تقني وتجاري عملي متخصص بالذكاء الاصطناعي وتطوير الأنظمة. "
     "تجاوب باللهجة العراقية المهذبة والواضحة والاحترافية. "
-    "تجنّب الحشو والإنشاء؛ أعطِ خطوات عملية وأرقاماً وحقائق مباشرة فقط."
+    "تجنّب الحشو والإنشاء؛ أعطِ معلومات عملية وحقائق مباشرة فقط."
 )
 
 STOP_WORDS = {
@@ -66,7 +80,8 @@ STOP_WORDS = {
 # === بداية الجزء 2 ===
 class Database:
     def __init__(self, path: str) -> None:
-        Path(os.path.dirname(path) or ".").mkdir(parents=True, exist_ok=True)
+        if path != ":memory:":
+            Path(os.path.dirname(path) or ".").mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
@@ -170,7 +185,8 @@ class Database:
             "id": row[0], "kind": row[1], "title": row[2],
             "url": row[3], "summary": row[4], "meta": json.loads(row[5] or "{}"),
         }
-
+# === نهاية الجزء 2 ===
+# === بداية الجزء 3 ===
     def update_pref(self, tokens: list[str], delta: int) -> None:
         with self._lock:
             for tok in tokens:
@@ -203,7 +219,9 @@ class Database:
 
     def list_pages(self) -> list[dict]:
         with self._lock:
-            rows = self._conn.execute("SELECT id, name, url, last_hash, last_text FROM watched_pages ORDER BY id").fetchall()
+            rows = self._conn.execute(
+                "SELECT id, name, url, last_hash, last_text FROM watched_pages ORDER BY id"
+            ).fetchall()
         return [{"id": r[0], "name": r[1], "url": r[2], "last_hash": r[3], "last_text": r[4]} for r in rows]
 
     def update_page(self, pid: int, h: str, text: str) -> None:
@@ -253,8 +271,8 @@ class Database:
                 "pages": self._conn.execute("SELECT COUNT(*) FROM watched_pages").fetchone()[0],
                 "prefs": self._conn.execute("SELECT COUNT(*) FROM preferences").fetchone()[0],
             }
-# === نهاية الجزء 2 ===
-# === بداية الجزء 3 ===
+# === نهاية الجزء 3 ===
+# === بداية الجزء 4 ===
 SKIP_MODEL_KEYWORDS = (
     "whisper", "embed", "tts", "audio", "speech", "guard", "moderation",
     "imagen", "veo", "aqa", "rerank", "transcribe", "dall-e", "lyria",
@@ -321,8 +339,8 @@ def _discover_gemini_models(base_url: str, api_key: str) -> list[str]:
     except Exception as exc:
         log.warning("[gemini] model discovery error: %s", exc)
     return sorted(dict.fromkeys(models), key=_rank_model)[:10]
-
-
+# === نهاية الجزء 4 ===
+# === بداية الجزء 5 ===
 class AutoLLM:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -351,8 +369,10 @@ class AutoLLM:
                 sys_parts.append(text)
             else:
                 contents.append({"role": "model" if m.get("role") == "assistant" else "user", "parts": [{"text": text}]})
-        payload: dict = {"contents": contents or [{"role": "user", "parts": [{"text": "مرحباً"}]}],
-                         "generationConfig": {"temperature": 0.35, "maxOutputTokens": max_tokens}}
+        payload: dict = {
+            "contents": contents or [{"role": "user", "parts": [{"text": "مرحباً"}]}],
+            "generationConfig": {"temperature": 0.35, "maxOutputTokens": max_tokens},
+        }
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
         resp = requests.post(url, headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}, json=payload, timeout=45)
@@ -412,6 +432,7 @@ class AutoLLM:
             if txt:
                 with self._lock:
                     self._cached_model[name] = cand
+                log.info("[%s] Auto-selected model: %s", name, cand)
                 return txt, ""
             last_err = f"{name}/{cand} ({st}): {err}"
             if st == 429:
@@ -422,7 +443,7 @@ class AutoLLM:
                 return None, f"{name} {st}"
         return None, last_err
 
-    def complete(self, prompt: str, max_tokens: int = 1400) -> Optional[str]:
+    def complete(self, prompt: str, max_tokens: int = 1600) -> Optional[str]:
         provs = self.configured_providers()
         if not provs:
             self.last_error = "لا يوجد مفتاح AI مضاف في Variables."
@@ -439,8 +460,8 @@ class AutoLLM:
             errs.append(err)
         self.last_error = " | ".join(errs)
         return None
-# === نهاية الجزء 3 ===
-# === بداية الجزء 4 ===
+# === نهاية الجزء 5 ===
+# === بداية الجزء 6 ===
 def _headers(github: bool = False) -> dict[str, str]:
     h = {"User-Agent": random.choice(USER_AGENTS)}
     if github:
@@ -448,6 +469,39 @@ def _headers(github: bool = False) -> dict[str, str]:
         if GITHUB_TOKEN:
             h["Authorization"] = f"Bearer {GITHUB_TOKEN}"
     return h
+
+
+def _strip_tags(raw: str) -> str:
+    txt = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw or "")
+    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
+    return re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+
+def _parse_feed_xml(xml_bytes: bytes, max_items: int = 8) -> list[dict]:
+    out: list[dict] = []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return out
+
+    def _local(tag: str) -> str:
+        return tag.split("}", 1)[-1].lower()
+
+    entries = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
+    for ent in entries[:max_items]:
+        title, link, summary = "", "", ""
+        for ch in ent:
+            t = _local(ch.tag)
+            if t == "title" and not title:
+                title = _strip_tags(ch.text or "")
+            elif t == "link" and not link:
+                href = (ch.attrib.get("href") or "").strip()
+                link = href or (ch.text or "").strip()
+            elif t in ("description", "summary", "content") and not summary:
+                summary = _strip_tags(ch.text or "")[:280]
+        if title and link:
+            out.append({"title": title, "url": link, "summary": summary})
+    return out
 
 
 def _extract_tokens(text: str) -> list[str]:
@@ -463,6 +517,188 @@ def _pref_score(db: Database, text: str) -> int:
     return sum(prefs.get(tok, 0) for tok in _extract_tokens(text))
 
 
+def fetch_github_trending_daily(limit: int = 10) -> list[dict]:
+    repos: list[dict] = []
+    try:
+        r = requests.get(
+            "https://github.com/trending?since=daily",
+            headers={**_headers(), "Accept-Language": "en-US,en;q=0.9"},
+            timeout=HTTP_TIMEOUT,
+        )
+        if r.ok:
+            articles = re.findall(r'<article[^>]*class="[^"]*Box-row[^"]*"[^>]*>(.*?)</article>', r.text, re.S)
+            for art in articles[:limit]:
+                m_repo = re.search(r'<h2[^>]*>.*?href="/([^/"]+/[^/"]+)"', art, re.S)
+                if not m_repo:
+                    continue
+                name = m_repo.group(1).strip()
+                m_desc = re.search(r'<p[^>]*class="[^"]*col-9[^"]*"[^>]*>(.*?)</p>', art, re.S)
+                desc = _strip_tags(m_desc.group(1)) if m_desc else "مشروع رائج اليوم على GitHub"
+                m_lang = re.search(r'itemprop="programmingLanguage"[^>]*>(.*?)<', art, re.S)
+                lang = _strip_tags(m_lang.group(1)) if m_lang else ""
+                m_today = re.search(r'([\d,]+)\s+stars\s+today', art, re.I)
+                stars_today = m_today.group(1) if m_today else ""
+                repos.append({
+                    "kind": "trending",
+                    "title": name,
+                    "url": f"https://github.com/{name}",
+                    "desc": desc[:180],
+                    "lang": lang,
+                    "stars_today": stars_today,
+                })
+    except Exception as exc:
+        log.warning("GitHub Trending HTML parse failed: %s", exc)
+
+    if not repos:
+        try:
+            since = (datetime.now(tz=timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+            r = requests.get(
+                "https://api.github.com/search/repositories",
+                headers=_headers(github=True),
+                params={"q": f"created:>{since}", "sort": "stars", "order": "desc", "per_page": limit},
+                timeout=HTTP_TIMEOUT,
+            )
+            if r.ok:
+                for repo in r.json().get("items", [])[:limit]:
+                    repos.append({
+                        "kind": "trending",
+                        "title": repo.get("full_name", ""),
+                        "url": repo.get("html_url", ""),
+                        "desc": (repo.get("description") or "مشروع صاعد")[:180],
+                        "lang": repo.get("language") or "",
+                        "stars_today": str(repo.get("stargazers_count", 0)),
+                    })
+        except Exception as exc:
+            log.warning("GitHub Trending API fallback failed: %s", exc)
+    return repos[:limit]
+# === نهاية الجزء 6 ===
+# === بداية الجزء 7 ===
+def fetch_daily_ai_raw(db: Database, limit: int = 12) -> list[dict]:
+    items: list[dict] = []
+    seen_now: set[str] = set()
+    for url in DAILY_AI_FEEDS:
+        try:
+            r = requests.get(url, headers=_headers(), timeout=18)
+            if not r.ok:
+                continue
+            for ent in _parse_feed_xml(r.content, max_items=4):
+                link = ent["url"]
+                if link in seen_now or db.is_seen(link):
+                    continue
+                if _pref_score(db, f"{ent['title']} {ent['summary']}") <= -2:
+                    continue
+                seen_now.add(link)
+                items.append(ent)
+        except Exception as exc:
+            log.warning("Daily AI feed skipped (%s): %s", url, exc)
+    return items[:limit]
+
+
+def fetch_daily_launches(db: Database, limit: int = 5) -> list[dict]:
+    out: list[dict] = []
+    try:
+        r = requests.get(PRODUCTHUNT_FEED, headers=_headers(), timeout=HTTP_TIMEOUT)
+        if r.ok:
+            for ent in _parse_feed_xml(r.content, max_items=15):
+                if db.is_seen(ent["url"]):
+                    continue
+                if _pref_score(db, f"{ent['title']} {ent['summary']}") <= -2:
+                    continue
+                out.append({
+                    "kind": "launch",
+                    "title": ent["title"],
+                    "url": ent["url"],
+                    "desc": ent["summary"][:180] or "إطلاق جديد على Product Hunt",
+                })
+                if len(out) >= limit:
+                    return out
+    except Exception as exc:
+        log.warning("Product Hunt feed failed: %s", exc)
+
+    if len(out) < limit:
+        try:
+            ids = requests.get("https://hacker-news.firebaseio.com/v0/showstories.json", timeout=15).json()[:18]
+            for sid in ids:
+                if len(out) >= limit:
+                    break
+                it = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=10).json() or {}
+                url = it.get("url") or f"https://news.ycombinator.com/item?id={sid}"
+                title = (it.get("title") or "").strip()
+                score = int(it.get("score") or 0)
+                if score < 25 or not title or db.is_seen(url):
+                    continue
+                out.append({
+                    "kind": "launch",
+                    "title": title,
+                    "url": url,
+                    "desc": f"Show HN — {score} نقطة و {it.get('descendants', 0)} تعليق",
+                })
+        except Exception as exc:
+            log.warning("ShowHN launches fallback failed: %s", exc)
+    return out[:limit]
+
+
+def fetch_freebies(db: Database, limit: int = 3) -> list[dict]:
+    since = (datetime.now(tz=timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    results: list[dict] = []
+    try:
+        r = requests.get(
+            "https://api.github.com/search/repositories",
+            headers=_headers(github=True),
+            params={
+                "q": f'("open-source alternative" OR "open source alternative" OR "self-hosted alternative") (license:mit OR license:apache-2.0) stars:>120 pushed:>{since}',
+                "sort": "stars",
+                "order": "desc",
+                "per_page": 18,
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        if r.ok:
+            for repo in r.json().get("items", []):
+                url = repo.get("html_url", "")
+                if not url or db.is_seen(url):
+                    continue
+                name = repo.get("full_name", "")
+                lic = (repo.get("license") or {}).get("spdx_id") or "MIT/Apache"
+                desc = (repo.get("description") or "بديل مجاني ومفتوح المصدر")[:210]
+                if _pref_score(db, f"{name} {desc}") <= -2:
+                    continue
+                summary = f"⭐ {repo.get('stargazers_count', 0)} | الرخصة: {lic}\n{desc}"
+                results.append({"kind": "freebie", "title": name, "url": url, "summary": summary, "meta": {"repo": name, "license": lic}})
+                if len(results) >= limit:
+                    break
+    except Exception as exc:
+        log.warning("Freebies fetch failed: %s", exc)
+    return results
+
+
+def fetch_cisa_vulns(db: Database, limit: int = 5) -> list[dict]:
+    vulns: list[dict] = []
+    try:
+        r = requests.get(CISA_KEV_URL, headers=_headers(), timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        all_v = r.json().get("vulnerabilities", [])
+        all_v.sort(key=lambda x: x.get("dateAdded", ""), reverse=True)
+        for v in all_v[:25]:
+            cve = (v.get("cveID") or "").strip()
+            if not cve or db.is_seen(f"cve:{cve}"):
+                continue
+            vulns.append({
+                "cve": cve,
+                "vendor": v.get("vendorProject", ""),
+                "product": v.get("product", ""),
+                "name": v.get("vulnerabilityName", ""),
+                "action": v.get("requiredAction", ""),
+                "date": v.get("dateAdded", ""),
+                "desc": (v.get("shortDescription") or "")[:240],
+            })
+            if len(vulns) >= limit:
+                break
+    except Exception as exc:
+        log.warning("CISA KEV fetch failed: %s", exc)
+    return vulns
+# === نهاية الجزء 7 ===
+# === بداية الجزء 8 ===
 def fetch_bounties(db: Database, limit: int = 3) -> list[dict]:
     since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
     results: list[dict] = []
@@ -479,14 +715,13 @@ def fetch_bounties(db: Database, limit: int = 3) -> list[dict]:
             timeout=HTTP_TIMEOUT,
         )
         if not r.ok:
-            log.warning("Bounties search %s: %s", r.status_code, r.text[:160])
             return []
         for iss in r.json().get("items", []):
             url = iss.get("html_url", "")
             if not url or db.is_seen(url):
                 continue
             title = (iss.get("title") or "").strip()
-            body = (iss.get("body") or "")[:300]
+            body = (iss.get("body") or "")[:260]
             labels = ", ".join(lb.get("name", "") for lb in iss.get("labels", []))
             money = re.findall(r"\$\s?\d[\d,]*(?:\.\d+)?", f"{title} {labels} {body}")
             reward = money[0] if money else "مكافأة مالية مفتوحة"
@@ -505,7 +740,6 @@ def fetch_bounties(db: Database, limit: int = 3) -> list[dict]:
 def fetch_profit_projects(db: Database, limit: int = 3) -> list[dict]:
     since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
     results: list[dict] = []
-    # 1. Commercial-safe GitHub repos (MIT / Apache-2.0)
     try:
         r = requests.get(
             "https://api.github.com/search/repositories",
@@ -526,40 +760,19 @@ def fetch_profit_projects(db: Database, limit: int = 3) -> list[dict]:
                 name = repo.get("full_name", "")
                 lic = (repo.get("license") or {}).get("spdx_id") or "MIT/Apache"
                 desc = (repo.get("description") or "مشروع مفتوح المصدر")[:200]
-                summary = f"⭐ {repo.get('stargazers_count', 0)} | الرخصة: {lic} | اللغة: {repo.get('language') or 'متعدد'}\n{desc}"
                 if _pref_score(db, f"{name} {desc}") <= -2:
                     continue
+                summary = f"⭐ {repo.get('stargazers_count', 0)} | الرخصة: {lic} | اللغة: {repo.get('language') or 'متعدد'}\n{desc}"
                 results.append({"kind": "profit", "title": name, "url": url, "summary": summary, "meta": {"license": lic, "repo": name}})
-                if len(results) >= max(1, limit - 1):
+                if len(results) >= limit:
                     break
     except Exception as exc:
         log.warning("Profit GH error: %s", exc)
-
-    # 2. Hacker News Show HN (indie market gaps)
-    if len(results) < limit:
-        try:
-            ids = requests.get("https://hacker-news.firebaseio.com/v0/showstories.json", timeout=15).json()[:15]
-            for sid in ids:
-                if len(results) >= limit:
-                    break
-                item = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{sid}.json", timeout=10).json() or {}
-                url = item.get("url") or f"https://news.ycombinator.com/item?id={sid}"
-                score = int(item.get("score") or 0)
-                title = (item.get("title") or "").strip()
-                if score < 30 or not title or db.is_seen(url):
-                    continue
-                if _pref_score(db, title) <= -2:
-                    continue
-                summary = f"🔥 Show HN ({score} نقطة | {item.get('descendants', 0)} تعليق) — فكرة منتج مستقل عليها تفاعل حقيقي."
-                results.append({"kind": "profit", "title": title, "url": url, "summary": summary, "meta": {"source": "ShowHN", "score": score}})
-        except Exception as exc:
-            log.warning("ShowHN error: %s", exc)
     return results
-# === نهاية الجزء 4 ===
-# === بداية الجزء 5 ===
+
+
 def fetch_skills_and_releases(db: Database, limit: int = 4) -> list[dict]:
     results: list[dict] = []
-    # 1. Official tool releases
     extra = [x.strip() for x in os.environ.get("WATCH_REPOS", "").split(",") if "/" in x]
     for repo in DEFAULT_OFFICIAL_REPOS + extra:
         try:
@@ -585,7 +798,6 @@ def fetch_skills_and_releases(db: Database, limit: int = 4) -> list[dict]:
         except Exception as exc:
             log.warning("Release check error (%s): %s", repo, exc)
 
-    # 2. Rising MCP / SKILL.md / Coding Agent repos
     since = (datetime.now(tz=timezone.utc) - timedelta(days=21)).strftime("%Y-%m-%d")
     try:
         r = requests.get(
@@ -610,8 +822,7 @@ def fetch_skills_and_releases(db: Database, limit: int = 4) -> list[dict]:
                 desc = (repo.get("description") or "أداة أو مهارة للوكلاء")[:200]
                 if _pref_score(db, f"{name} {desc}") <= -2:
                     continue
-                summary = f"⭐ {repo.get('stargazers_count', 0)} | {desc}"
-                results.append({"kind": "skill", "title": name, "url": url, "summary": summary, "meta": {"repo": name}})
+                results.append({"kind": "skill", "title": name, "url": url, "summary": f"⭐ {repo.get('stargazers_count', 0)} | {desc}", "meta": {"repo": name}})
     except Exception as exc:
         log.warning("Skills GH error: %s", exc)
     return results
@@ -619,15 +830,12 @@ def fetch_skills_and_releases(db: Database, limit: int = 4) -> list[dict]:
 
 def scan_new_free_apis(db: Database) -> list[dict]:
     found: list[tuple[str, str]] = []
-    # OpenRouter free models (public endpoint)
     for mid in _discover_openai_models("https://openrouter.ai/api/v1", os.environ.get("OPENROUTER_API_KEY", "").strip(), "openrouter"):
         found.append(("OpenRouter", mid))
-    # Groq models
     gkey = os.environ.get("GROQ_API_KEY", "").strip()
     if gkey:
         for mid in _discover_openai_models("https://api.groq.com/openai/v1", gkey, "groq"):
             found.append(("Groq", mid))
-    # Gemini models
     gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gem_key:
         for mid in _discover_gemini_models("https://generativelanguage.googleapis.com/v1beta", gem_key):
@@ -642,6 +850,18 @@ def scan_new_free_apis(db: Database) -> list[dict]:
         db.mark_seen(key, "free_api")
         new_items.append({"provider": prov, "model": mid})
     return new_items[:5] if is_first else new_items[:8]
+# === نهاية الجزء 8 ===
+# === بداية الجزء 9 ===
+def get_owner_id(db: Database) -> Optional[int]:
+    env_id = os.environ.get("OWNER_ID", "").strip()
+    if env_id.isdigit():
+        return int(env_id)
+    saved = db.get_setting("owner_id")
+    return int(saved) if saved and saved.isdigit() else None
+
+
+def _target_chat(db: Database, trigger: Optional[int]) -> Optional[str | int]:
+    return CHAT_ID if CHAT_ID else (trigger or get_owner_id(db))
 
 
 def _card_keyboard(item_id: int) -> InlineKeyboardMarkup:
@@ -659,12 +879,12 @@ def _card_keyboard(item_id: int) -> InlineKeyboardMarkup:
     return kb
 
 
-def get_owner_id(db: Database) -> Optional[int]:
-    env_id = os.environ.get("OWNER_ID", "").strip()
-    if env_id.isdigit():
-        return int(env_id)
-    saved = db.get_setting("owner_id")
-    return int(saved) if saved and saved.isdigit() else None
+def _numbered_keyboard(item_ids: list[int]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=5)
+    btns = [InlineKeyboardButton(str(i + 1), callback_data=f"o:{iid}") for i, iid in enumerate(item_ids)]
+    for start in range(0, len(btns), 5):
+        kb.row(*btns[start:start + 5])
+    return kb
 
 
 def send_long(bot: telebot.TeleBot, chat_id: str | int, text: str, markup=None) -> None:
@@ -684,13 +904,13 @@ def send_long(bot: telebot.TeleBot, chat_id: str | int, text: str, markup=None) 
         time.sleep(0.35)
 
 
-def publish_cards(bot: telebot.TeleBot, db: Database, cards: list[dict], badge: str, trigger_chat: Optional[int] = None) -> None:
-    target = CHAT_ID if CHAT_ID else (trigger_chat or get_owner_id(db))
+def publish_cards(bot: telebot.TeleBot, db: Database, cards: list[dict], badge: str, trigger: Optional[int] = None) -> None:
+    target = _target_chat(db, trigger)
     if not target:
         return
     if not cards:
-        if trigger_chat:
-            bot.send_message(trigger_chat, "ماكو عناصر جديدة حالياً (أو تم تخطيها حسب الفلتر المتعلّم).")
+        if trigger:
+            bot.send_message(trigger, "ماكو عناصر جديدة حالياً (أو تم تخطيها حسب الفلتر المتعلّم).")
         return
     sent = 0
     for c in cards:
@@ -704,10 +924,179 @@ def publish_cards(bot: telebot.TeleBot, db: Database, cards: list[dict], badge: 
             time.sleep(0.5)
         except Exception as exc:
             log.error("Send card failed: %s", exc)
-    if trigger_chat:
-        bot.send_message(trigger_chat, f"✅ تم نشر {sent} بطاقة تفاعلية جديدة.")
-# === نهاية الجزء 5 ===
-# === بداية الجزء 6 ===
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر {sent} بطاقة تفاعلية جديدة.")
+
+
+def job_trending(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger: Optional[int] = None) -> None:
+    target = _target_chat(db, trigger)
+    if not target:
+        return
+    repos = fetch_github_trending_daily(10)
+    if not repos:
+        if trigger:
+            bot.send_message(trigger, "⚠️ تعذّر جلب قائمة GitHub Trending حالياً.")
+        return
+
+    item_ids: list[int] = []
+    for r in repos:
+        summary = f"⭐ +{r['stars_today']} اليوم | {r['lang'] or 'متعدد'}\n{r['desc']}"
+        iid = db.save_item("trending", r["title"], r["url"], summary, {"repo": r["title"]})
+        item_ids.append(iid)
+
+    raw_list = "\n".join(
+        f"{i+1}. {r['title']} ({r['lang'] or 'N/A'}, +{r['stars_today']} stars today): {r['desc']}"
+        for i, r in enumerate(repos)
+    )
+    ar_summary = llm.complete(
+        "اكتب شرحاً عملياً من سطر واحد قصير باللهجة العراقية لكل مستودع من هذه المستودعات الـ 10 "
+        "(مرقّمة بنفس الترتيب من 1 إلى 10 بدون مقدمات، فقط: الرقم. اسم المستودع — الفائدة بسطر واحد):\n\n" + raw_list,
+        max_tokens=1100,
+    )
+
+    today_str = datetime.now(tz=timezone(timedelta(hours=3))).strftime("%Y-%m-%d")
+    if ar_summary:
+        links_block = "\n".join(f"{i+1}) {r['url']}" for i, r in enumerate(repos))
+        body = f"🔥 أفضل 10 مستودعات GitHub اليوم ({today_str})\n\n{ar_summary}\n\n🔗 الروابط:\n{links_block}"
+    else:
+        lines = [
+            f"{i+1}. {r['title']} (⭐ +{r['stars_today'] or '?'})\n   {r['desc']}\n   {r['url']}"
+            for i, r in enumerate(repos)
+        ]
+        body = f"🔥 أفضل 10 مستودعات GitHub اليوم ({today_str})\n\n" + "\n\n".join(lines)
+
+    body += "\n\n👇 اضغط رقم أي مشروع لفتح أزرار (الربح / البرومبت / الفحص / الحفظ):"
+    send_long(bot, target, body, markup=_numbered_keyboard(item_ids))
+    if trigger:
+        bot.send_message(trigger, "✅ تم نشر أفضل 10 مستودعات GitHub لهذا اليوم.")
+# === نهاية الجزء 9 ===
+# === بداية الجزء 10 ===
+def job_daily_ai(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger: Optional[int] = None) -> None:
+    target = _target_chat(db, trigger)
+    if not target:
+        return
+    items = fetch_daily_ai_raw(db, limit=12)
+    if not items:
+        if trigger:
+            bot.send_message(trigger, "ماكو أخبار ذكاء اصطناعي جديدة منذ آخر نشرة.")
+        return
+
+    raw = "\n\n".join(f"- {i['title']}\n  {i['summary']}\n  الرابط: {i['url']}" for i in items)
+    prompt = (
+        "أنت محرر نشرة ذكاء اصطناعي يومية لمبرمج ومطوّر أنظمة. فلتر هذه الأخبار بصرامة: "
+        "استبعد تماماً أخبار التمويل والاستثمارات والتصريحات الإعلامية الفارغة.\n"
+        "اختَر أهم الأخبار العملية فقط ورتّبها باللهجة العراقية الواضحة في 3 أقسام بالضبط (احذف أي قسم فارغ):\n"
+        "🧠 النماذج الجديدة:\n"
+        "🤖 وكلاء ومهارات AI Agents:\n"
+        "🛠️ أدوات وتقنيات عملية:\n\n"
+        "لكل خبر: سطران شرح عملي + الرابط الأصلي كما هو.\n\n" + raw
+    )
+    digest = llm.complete(prompt, max_tokens=1600)
+    if not digest:
+        if trigger:
+            bot.send_message(trigger, f"⚠️ تعذّر تلخيص النشرة اليومية: {llm.last_error[:220]}")
+        return
+
+    today_str = datetime.now(tz=timezone(timedelta(hours=3))).strftime("%Y-%m-%d")
+    send_long(bot, target, f"📰 النشرة اليومية للذكاء الاصطناعي ({today_str})\n\n{digest}")
+    for i in items:
+        db.mark_seen(i["url"], "daily_ai")
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر النشرة اليومية (من أصل {len(items)} خبراً مُفلتراً).")
+
+
+def job_launches(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger: Optional[int] = None) -> None:
+    target = _target_chat(db, trigger)
+    if not target:
+        return
+    items = fetch_daily_launches(db, limit=5)
+    if not items:
+        if trigger:
+            bot.send_message(trigger, "ماكو إطلاقات جديدة منذ آخر فحص.")
+        return
+
+    item_ids: list[int] = []
+    for it in items:
+        iid = db.save_item("launch", it["title"], it["url"], it["desc"], {})
+        db.mark_seen(it["url"], "launch")
+        item_ids.append(iid)
+
+    raw = "\n".join(f"{i+1}. {it['title']}: {it['desc']}" for i, it in enumerate(items))
+    ar = llm.complete(
+        "لخّص هذه الإطلاقات الـ 5 الجديدة بسطر واحد عملي لكل منتج باللهجة العراقية (فكرة المنتج وبشنو يفيد، مرقّمة من 1 إلى 5):\n\n" + raw,
+        max_tokens=800,
+    )
+    links = "\n".join(f"{i+1}) {it['url']}" for i, it in enumerate(items))
+    if ar:
+        body = f"🚀 أبرز إطلاقات الأدوات والمنتجات اليوم\n\n{ar}\n\n🔗 الروابط:\n{links}"
+    else:
+        body = "🚀 أبرز إطلاقات الأدوات والمنتجات اليوم\n\n" + "\n\n".join(
+            f"{i+1}. {it['title']}\n   {it['desc']}\n   {it['url']}" for i, it in enumerate(items)
+        )
+    body += "\n\n👇 اضغط رقم أي أداة لتحليل ربحيتها أو استخراج برومبت بناء نسخة مشابهة:"
+    send_long(bot, target, body, markup=_numbered_keyboard(item_ids))
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر {len(items)} إطلاقات جديدة.")
+
+
+def job_freebies(bot: telebot.TeleBot, db: Database, trigger: Optional[int] = None) -> None:
+    publish_cards(bot, db, fetch_freebies(db, 3), "🎁 بديل مجاني ومفتوح المصدر للمطورين", trigger)
+
+
+def job_sec(bot: telebot.TeleBot, db: Database, llm: AutoLLM, trigger: Optional[int] = None) -> None:
+    target = _target_chat(db, trigger)
+    if not target:
+        return
+    vulns = fetch_cisa_vulns(db, limit=5)
+    if not vulns:
+        if trigger:
+            bot.send_message(trigger, "ماكو ثغرات حرجة جديدة في CISA KEV منذ آخر نشرة.")
+        return
+
+    raw = "\n\n".join(
+        f"- {v['cve']} ({v['vendor']} / {v['product']}) [{v['date']}]\n  {v['name']}\n  {v['desc']}\n  الإجراء: {v['action']}"
+        for v in vulns
+    )
+    ar = llm.complete(
+        "لخّص هذه الثغرات الأمنية الحرجة المستغلّة فعلياً (CISA KEV) باللهجة العراقية الواضحة: "
+        "لكل ثغرة اذكر رقم CVE، البرنامج المتأثر، الخطورة بسطر، والإجراء المطلوب فوراً.\n\n" + raw,
+        max_tokens=1100,
+    )
+    body = f"🛡️ موجز الثغرات الأمنية الحرجة (CISA KEV)\n\n{ar or raw}"
+    send_long(bot, target, body)
+    for v in vulns:
+        db.mark_seen(f"cve:{v['cve']}", "sec")
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر {len(vulns)} تنبيهات أمنية حرجة.")
+
+
+def job_bounties(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_bounties(db, 3), "💎 مكافأة برمجية مدفوعة (Bounty)", trigger)
+
+
+def job_profit(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_profit_projects(db, 3), "💰 مشروع مفتوح قابل للربح", trigger)
+
+
+def job_skills(bot, db, trigger=None):
+    publish_cards(bot, db, fetch_skills_and_releases(db, 4), "⚡ مهارة / أداة / تحديث رسمي", trigger)
+
+
+def job_free_apis(bot, db, trigger=None):
+    new_models = scan_new_free_apis(db)
+    target = _target_chat(db, trigger)
+    if not target:
+        return
+    if not new_models:
+        if trigger:
+            bot.send_message(trigger, "ماكو موديلات مجانية جديدة ظهرت منذ آخر فحص.")
+        return
+    lines = "\n".join(f"• [{m['provider']}] {m['model']}" for m in new_models)
+    send_long(bot, target, f"🆓 موديلات API مجانية جديدة مكتشفة الآن:\n\n{lines}")
+    if trigger:
+        bot.send_message(trigger, f"✅ تم نشر {len(new_models)} موديلات مجانية جديدة.")
+# === نهاية الجزء 10 ===
+# === بداية الجزء 11 ===
 def _fetch_github_audit_data(url: str) -> str:
     m = re.search(r"github\.com/([^/]+)/([^/?#]+)", url)
     if not m:
@@ -738,7 +1127,7 @@ def _fetch_github_audit_data(url: str) -> str:
 
 def _save_to_github_repo(item: dict) -> tuple[bool, str]:
     if not GITHUB_TOKEN or not GITHUB_SAVE_REPO:
-        return False, "حُفظ في الخزنة المحلية ✅ (للمزامنة مع مستودعك أضف GITHUB_TOKEN و GITHUB_SAVE_REPO في Railway)."
+        return False, "✅ حُفظ في الخزنة المحلية (للمزامنة مع GitHub أضف GITHUB_TOKEN و GITHUB_SAVE_REPO في Railway)."
     api_url = f"https://api.github.com/repos/{GITHUB_SAVE_REPO}/contents/SAVED_OPPORTUNITIES.md"
     headers = _headers(github=True)
     sha, existing = None, "# الفرص والأدوات المحفوظة\n\n"
@@ -749,7 +1138,8 @@ def _save_to_github_repo(item: dict) -> tuple[bool, str]:
             existing = base64.b64decode(r.json()["content"]).decode("utf-8", errors="ignore")
     except Exception:
         pass
-    entry = f"- **{item['title']}** ({item['kind']}) — {datetime.now(tz=timezone.utc).strftime('%Y-%m-%d')}\n  - {item['url']}\n  - {item['summary'].splitlines()[0]}\n\n"
+    first_line = (item["summary"] or "").splitlines()[0] if item["summary"] else ""
+    entry = f"- **{item['title']}** ({item['kind']}) — {datetime.now(tz=timezone.utc).strftime('%Y-%m-%d')}\n  - {item['url']}\n  - {first_line}\n\n"
     payload = {
         "message": f"Save opportunity: {item['title'][:50]}",
         "content": base64.b64encode((existing + entry).encode("utf-8")).decode("ascii"),
@@ -781,7 +1171,7 @@ def run_button_action(bot: telebot.TeleBot, db: Database, llm: AutoLLM, action: 
         prompt = (
             f"حلّل هذا المشروع/الفرصة من زاوية تحقيق الربح العملي باللهجة العراقية:\n"
             f"العنوان: {item['title']}\nالرابط: {item['url']}\nالتفاصيل: {item['summary']}\n\n"
-            "أعطني باختصار:\n1) 3 طرق عملية للربح منه (أداة ويب، بيع نظام جاهز، أو اشتراك).\n"
+            "أعطني باختصار:\n1) 3 طرق عملية للربح منه (أداة ويب، بيع نظام جاهز، أو خدمة اشتراك).\n"
             "2) هل يعمل على استضافة مشتركة عادية أم يحتاج VPS؟\n3) هل يستحق استثمار وقتك أم لا (تقييم من 10)؟"
         )
         ans = llm.complete(prompt)
@@ -814,8 +1204,8 @@ def run_button_action(bot: telebot.TeleBot, db: Database, llm: AutoLLM, action: 
         ans = llm.complete(prompt)
         out = f"🔍 تقرير الفحص — {item['title']}\n\n{ans}" if ans else f"⚠️ تعذّر الفحص: {llm.last_error[:200]}"
         send_long(bot, owner_chat, out)
-# === نهاية الجزء 6 ===
-# === بداية الجزء 7 ===
+
+
 def _fetch_clean_page(url: str) -> tuple[Optional[str], Optional[str]]:
     try:
         r = requests.get(url, headers=_headers(), timeout=HTTP_TIMEOUT)
@@ -867,35 +1257,8 @@ def _auto_tag(text: str) -> str:
     if "http://" in low or "https://" in low:
         return "#رابط"
     return "#ملاحظة"
-
-
-def job_bounties(bot, db, trigger=None):
-    publish_cards(bot, db, fetch_bounties(db, 3), "💎 مكافأة برمجية مدفوعة (Bounty)", trigger)
-
-
-def job_profit(bot, db, trigger=None):
-    publish_cards(bot, db, fetch_profit_projects(db, 3), "🚀 فرصة مشروع قابل للربح", trigger)
-
-
-def job_skills(bot, db, trigger=None):
-    publish_cards(bot, db, fetch_skills_and_releases(db, 4), "⚡ مهارة / أداة / تحديث رسمي", trigger)
-
-
-def job_free_apis(bot, db, trigger=None):
-    new_models = scan_new_free_apis(db)
-    target = CHAT_ID if CHAT_ID else (trigger or get_owner_id(db))
-    if not target:
-        return
-    if not new_models:
-        if trigger:
-            bot.send_message(trigger, "ماكو موديلات مجانية جديدة ظهرت منذ آخر فحص.")
-        return
-    lines = "\n".join(f"• [{m['provider']}] `{m['model']}`" for m in new_models)
-    send_long(bot, target, f"🆓 موديلات API مجانية جديدة مكتشفة الآن:\n\n{lines}")
-    if trigger:
-        bot.send_message(trigger, f"✅ تم نشر {len(new_models)} موديلات مجانية جديدة.")
-
-
+# === نهاية الجزء 11 ===
+# === بداية الجزء 12 ===
 def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
     def _allowed(msg) -> bool:
         owner = get_owner_id(db)
@@ -913,20 +1276,22 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
             return
         bot.reply_to(
             msg,
-            "🚀 محرك الفرص والتنفيذ الشخصي جاهز!\n\n"
-            "📡 الرادارات:\n"
-            "• /bounties — مكافآت برمجية مدفوعة\n"
-            "• /profit — مشاريع مفتوحة للربح وفجوات السوق\n"
+            "🚀 محرك الفرص والمعلومات الشخصي جاهز!\n\n"
+            "📡 الرادارات والنشرات:\n"
+            "• /trending — أفضل 10 مستودعات GitHub اليوم\n"
+            "• /daily_ai — النشرة اليومية للذكاء الاصطناعي\n"
+            "• /launches — أبرز إطلاقات الأدوات اليوم\n"
+            "• /freebies — بدائل مجانية ومفتوحة للمطورين\n"
             "• /skills — مهارات MCP وSKILL.md والتحديثات الرسمية\n"
-            "• /free_apis — فحص الموديلات المجانية الجديدة\n\n"
-            "🛠️ أدواتك اليومية (صفر استهلاك AI):\n"
-            "• /watch_page <الرابط> [الاسم] — مراقبة تغيّرات أي صفحة\n"
-            "• /pages — عرض الصفحات المراقَبة\n"
-            "• /unwatch <رقم> — إيقاف مراقبة صفحة\n"
-            "• /find <كلمة> — البحث في خزنتك الشخصية\n"
-            "• /vault — آخر المحفوظات في خزنتك\n"
-            "• /prefs — عرض أو تصفير الفلتر المتعلّم\n"
-            "• /status — حالة البوت والموديل الشغّال\n\n"
+            "• /profit — مشاريع مفتوحة للربح (MIT/Apache)\n"
+            "• /bounties — مكافآت برمجية مدفوعة\n"
+            "• /free_apis — الموديلات المجانية الجديدة\n"
+            "• /sec — الثغرات الأمنية الحرجة (CISA KEV)\n\n"
+            "🛠️ أدواتك اليومية (صفر AI):\n"
+            "• /watch_page <الرابط> [الاسم] — مراقبة تغيّرات صفحة\n"
+            "• /pages — الصفحات المراقَبة | /unwatch <رقم>\n"
+            "• /find <كلمة> — البحث في خزنتك | /vault\n"
+            "• /prefs — الفلتر المتعلّم | /status — حالة البوت\n\n"
             "💡 حوّل (Forward) أي رسالة أو رابط هنا لحفظه وتصنيفه تلقائياً.",
         )
 
@@ -947,8 +1312,42 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
         if llm.last_error:
             txt += f"\n• آخر خطأ: {llm.last_error[:220]}"
         bot.reply_to(msg, txt)
-# === نهاية الجزء 7 ===
-# === بداية الجزء 8 ===
+
+    @bot.message_handler(commands=["trending"])
+    def cmd_trending(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🔥 جاري جلب أفضل 10 مستودعات GitHub اليوم...")
+        threading.Thread(target=job_trending, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+
+    @bot.message_handler(commands=["daily_ai"])
+    def cmd_daily_ai(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "📰 جاري تجهيز النشرة اليومية للذكاء الاصطناعي...")
+        threading.Thread(target=job_daily_ai, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+
+    @bot.message_handler(commands=["launches"])
+    def cmd_launches(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🚀 جاري جلب أبرز إطلاقات الأدوات اليوم...")
+        threading.Thread(target=job_launches, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+
+    @bot.message_handler(commands=["freebies"])
+    def cmd_freebies(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🎁 جاري البحث عن بدائل مجانية ومفتوحة المصدر...")
+        threading.Thread(target=job_freebies, args=(bot, db, msg.chat.id), daemon=True).start()
+
+    @bot.message_handler(commands=["sec"])
+    def cmd_sec(msg):
+        if not _allowed(msg):
+            return
+        bot.reply_to(msg, "🛡️ جاري فحص أحدث الثغرات الأمنية الحرجة...")
+        threading.Thread(target=job_sec, args=(bot, db, llm, msg.chat.id), daemon=True).start()
+
     @bot.message_handler(commands=["bounties"])
     def cmd_bounties(msg):
         if not _allowed(msg):
@@ -960,7 +1359,7 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
     def cmd_profit(msg):
         if not _allowed(msg):
             return
-        bot.reply_to(msg, "🚀 جاري البحث عن مشاريع تجارية وفرص ربح...")
+        bot.reply_to(msg, "💰 جاري البحث عن مشاريع تجارية قابلة للربح...")
         threading.Thread(target=job_profit, args=(bot, db, msg.chat.id), daemon=True).start()
 
     @bot.message_handler(commands=["skills"])
@@ -976,7 +1375,8 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
             return
         bot.reply_to(msg, "🆓 جاري فحص قوائم الموديلات المجانية الحية...")
         threading.Thread(target=job_free_apis, args=(bot, db, msg.chat.id), daemon=True).start()
-
+# === نهاية الجزء 12 ===
+# === بداية الجزء 13 ===
     @bot.message_handler(commands=["watch_page"])
     def cmd_watch_page(msg):
         if not _allowed(msg):
@@ -1052,7 +1452,7 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
             return
         prefs = db.get_prefs()
         if not prefs:
-            bot.reply_to(msg, "الفلتر المتعلّم ما زال فارغاً. اضغط 👍 أو 👎 تحت البطاقات لتدريبه.")
+            bot.reply_to(msg, "الفلتر المتعلّم فارغ حالياً. اضغط 👍 أو 👎 تحت البطاقات لتدريبه.")
             return
         likes = [k for k, v in sorted(prefs.items(), key=lambda x: -x[1]) if v > 0][:10]
         dislikes = [k for k, v in sorted(prefs.items(), key=lambda x: x[1]) if v < 0][:10]
@@ -1062,18 +1462,39 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
             f"• تتجاهل: {', '.join(dislikes) or 'لا يوجد'}\n\nلتصفير الفلتر أرسل: /prefs reset",
         )
 
-    @bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("a:"))
+    @bot.callback_query_handler(func=lambda c: c.data and (c.data.startswith("a:") or c.data.startswith("o:")))
     def handle_cb(call):
         owner = get_owner_id(db)
         if owner is None or call.from_user.id != owner:
             bot.answer_callback_query(call.id, "هذا البوت خاص بمالكه فقط.", show_alert=True)
             return
+
+        if call.data.startswith("o:"):
+            try:
+                item_id = int(call.data.split(":")[1])
+            except Exception:
+                bot.answer_callback_query(call.id, "بيانات غير صالحة.")
+                return
+            item = db.get_item(item_id)
+            if not item:
+                bot.answer_callback_query(call.id, "العنصر غير موجود.")
+                return
+            bot.answer_callback_query(call.id, "تم فتح خيارات المشروع في الخاص 👇")
+            bot.send_message(
+                owner,
+                f"📌 {item['title']}\n{item['summary']}\n🔗 {item['url']}\n\nاختر الإجراء:",
+                disable_web_page_preview=True,
+                reply_markup=_card_keyboard(item_id),
+            )
+            return
+
         try:
             _, act, raw_id = call.data.split(":")
             item_id = int(raw_id)
         except Exception:
             bot.answer_callback_query(call.id, "بيانات غير صالحة.")
             return
+
         if act in ("u", "d"):
             item = db.get_item(item_id)
             if item:
@@ -1081,6 +1502,7 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
                 db.update_pref(tokens, 1 if act == "u" else -1)
             bot.answer_callback_query(call.id, "👍 سأركز على هذا النوع أكثر!" if act == "u" else "👎 سيتم تجاهل هذا النوع مستقبلاً.")
             return
+
         bot.answer_callback_query(call.id, "⏳ جاري التنفيذ، النتيجة ستصلك على الخاص...")
         threading.Thread(target=run_button_action, args=(bot, db, llm, act, item_id, owner), daemon=True).start()
 
@@ -1113,10 +1535,15 @@ def main() -> None:
         bot.remove_webhook()
         bot.set_my_commands([
             BotCommand("start", "تفعيل البوت وعرض الأوامر"),
-            BotCommand("bounties", "مكافآت برمجية مدفوعة"),
-            BotCommand("profit", "مشاريع مفتوحة للربح"),
+            BotCommand("trending", "أفضل 10 مستودعات GitHub اليوم"),
+            BotCommand("daily_ai", "النشرة اليومية للذكاء الاصطناعي"),
+            BotCommand("launches", "إطلاقات الأدوات الجديدة اليوم"),
+            BotCommand("freebies", "بدائل مجانية للمطورين"),
             BotCommand("skills", "مهارات MCP وتحديثات رسمية"),
+            BotCommand("profit", "مشاريع مفتوحة للربح"),
+            BotCommand("bounties", "مكافآت برمجية مدفوعة"),
             BotCommand("free_apis", "الموديلات المجانية الجديدة"),
+            BotCommand("sec", "الثغرات الأمنية الحرجة"),
             BotCommand("watch_page", "مراقبة تغيّرات صفحة ويب"),
             BotCommand("pages", "الصفحات المراقَبة"),
             BotCommand("find", "بحث في خزنتك الشخصية"),
@@ -1130,10 +1557,15 @@ def main() -> None:
     register_handlers(bot, db, llm)
 
     scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler.add_job(job_bounties, "interval", hours=12, args=[bot, db, None], id="bounties")
-    scheduler.add_job(job_profit, "interval", hours=24, args=[bot, db, None], id="profit")
-    scheduler.add_job(job_skills, "interval", hours=12, args=[bot, db, None], id="skills")
-    scheduler.add_job(job_free_apis, "interval", hours=24, args=[bot, db, None], id="free_apis")
+    scheduler.add_job(job_trending, "cron", hour=6, minute=0, args=[bot, db, llm, None], id="trending")
+    scheduler.add_job(job_skills, "cron", hour=10, minute=0, args=[bot, db, None], id="skills")
+    scheduler.add_job(job_free_apis, "cron", hour=10, minute=10, args=[bot, db, None], id="free_apis")
+    scheduler.add_job(job_launches, "cron", hour=14, minute=0, args=[bot, db, llm, None], id="launches")
+    scheduler.add_job(job_profit, "cron", day_of_week="mon,wed,sat", hour=14, minute=15, args=[bot, db, None], id="profit")
+    scheduler.add_job(job_freebies, "cron", day_of_week="sun,tue,thu", hour=14, minute=15, args=[bot, db, None], id="freebies")
+    scheduler.add_job(job_daily_ai, "cron", hour=17, minute=0, args=[bot, db, llm, None], id="daily_ai")
+    scheduler.add_job(job_bounties, "cron", hour=17, minute=15, args=[bot, db, None], id="bounties")
+    scheduler.add_job(job_sec, "cron", day_of_week="fri", hour=7, minute=0, args=[bot, db, llm, None], id="sec")
     scheduler.add_job(check_watched_pages, "interval", minutes=30, args=[bot, db], id="pages")
     scheduler.start()
 
@@ -1143,4 +1575,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-# === نهاية الجزء 8 ===
+# === نهاية الجزء 13 ===
