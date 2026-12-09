@@ -72,7 +72,8 @@ SYSTEM_PROMPT_IRAQI = (
     "أنت مساعد تقني ذكي ومتخصص بالذكاء الاصطناعي والبرمجة. "
     "تجاوب باللهجة العراقية المهذبة والواضحة والاحترافية. "
     "تكون إجاباتك مختصرة ومفيدة ومرتبة بدون حشو."
-)class Database:
+)
+class Database:
     def __init__(self, path: str) -> None:
         Path(os.path.dirname(path) or ".").mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
