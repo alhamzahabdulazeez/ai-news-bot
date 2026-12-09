@@ -12,6 +12,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code (single-file monolith)
 COPY app.py .
 
+# Fix broken Arabic UTF-8 encoding in app.py
+RUN pip install --no-cache-dir ftfy && python -c "import pathlib, ftfy; p = pathlib.Path('app.py'); p.write_text(ftfy.fix_encoding(p.read_text(encoding='utf-8')), encoding='utf-8')"
+
 # Data dir — on Railway, attach a Railway Volume mounted at /app/data so the
 # SQLite dedup DB survives restarts and redeploys. (Docker VOLUME instructions
 # are not supported by Railway.)
@@ -24,5 +27,6 @@ ENV CHAT_ID=""
 ENV GITHUB_TOKEN=""
 ENV BOT_DATA_DIR="/app/data"
 ENV PYTHONUNBUFFERED=1
+ENV PYTHONIOENCODING=utf-8
 
 CMD ["python", "app.py"]
