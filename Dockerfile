@@ -12,15 +12,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code (single-file monolith)
 COPY app.py .
 
-# Data dir — MUST be mounted from the host to survive container restarts.
-# Without a host volume the SQLite dedup DB resets on every restart,
-# causing every item to look "new" and be re-broadcast.
-# Correct run command:
-#   docker run -d --restart unless-stopped \
-#     -v /root/bot-data:/app/data \
-#     --env-file .env ai-news-bot
+# Data dir — on Railway, attach a Railway Volume mounted at /app/data so the
+# SQLite dedup DB survives restarts and redeploys. (Docker VOLUME instructions
+# are not supported by Railway.)
+# For plain Docker use: docker run -v /root/bot-data:/app/data ...
 RUN mkdir -p /app/data
-VOLUME /app/data
 
 ENV TELEGRAM_TOKEN=""
 ENV GROQ_API_KEY=""
