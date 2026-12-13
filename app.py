@@ -21,6 +21,7 @@ from typing import Optional
 
 import requests
 import telebot
+import deals
 from apscheduler.schedulers.background import BackgroundScheduler
 from telebot.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -1536,6 +1537,7 @@ def main() -> None:
         bot.set_my_commands([
             BotCommand("start", "تفعيل البوت وعرض الأوامر"),
             BotCommand("trending", "أفضل 10 مستودعات GitHub اليوم"),
+            BotCommand("deals", "عروض الذكاء الاصطناعي المجانية حسب الدولة"),
             BotCommand("daily_ai", "النشرة اليومية للذكاء الاصطناعي"),
             BotCommand("launches", "إطلاقات الأدوات الجديدة اليوم"),
             BotCommand("freebies", "بدائل مجانية للمطورين"),
@@ -1556,6 +1558,14 @@ def main() -> None:
 
     register_handlers(bot, db, llm)
 
+    deals.ensure_deals_schema(db)
+
+    def _is_owner(msg) -> bool:
+        owner = get_owner_id(db)
+        return owner is not None and msg.from_user and msg.from_user.id == owner
+
+    deals.register_deals_handlers(bot, db, _is_owner, send_long)
+
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(job_trending, "cron", hour=6, minute=0, args=[bot, db, llm, None], id="trending")
     scheduler.add_job(job_skills, "cron", hour=10, minute=0, args=[bot, db, None], id="skills")
@@ -1567,6 +1577,23 @@ def main() -> None:
     scheduler.add_job(job_bounties, "cron", hour=17, minute=15, args=[bot, db, None], id="bounties")
     scheduler.add_job(job_sec, "cron", day_of_week="fri", hour=7, minute=0, args=[bot, db, llm, None], id="sec")
     scheduler.add_job(check_watched_pages, "interval", minutes=30, args=[bot, db], id="pages")
+    scheduler.add_job(
+        deals.job_deals,
+        "interval",
+        hours=6,
+        args=[bot, db, llm, _target_chat, _card_keyboard, _pref_score],
+        id="deals_scan",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        deals.job_morning_digest,
+        "cron",
+        hour=5,
+        minute=30,
+        args=[bot, db, get_owner_id],
+        id="morning_digest",
+        replace_existing=True,
+    )
     scheduler.start()
 
     log.info("Personal Ops Bot running | CHAT_ID=%s | Owner=%s", CHAT_ID or "DM", get_owner_id(db))
