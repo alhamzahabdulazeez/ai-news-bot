@@ -234,6 +234,28 @@ def test_xai_model_is_preferred_over_discovered_models():
     print("[PASS] test_xai_model_is_preferred_over_discovered_models")
 
 
+def test_xai_provider_health_uses_its_models_endpoint():
+    app = _load_app()
+    provider = {
+        "name": "xai",
+        "type": "openai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": "xai-test-key",
+    }
+    response = types.SimpleNamespace(ok=True, status_code=200)
+    with patch.object(app.requests, "get", return_value=response) as get:
+        healthy, latency = app.AutoLLM.check_provider(provider)
+
+    assert healthy
+    assert latency >= 0
+    get.assert_called_once_with(
+        "https://api.x.ai/v1/models",
+        headers={"Authorization": "Bearer " + provider["api_key"]},
+        timeout=15,
+    )
+    print("[PASS] test_xai_provider_health_uses_its_models_endpoint")
+
+
 def test_healthy_node_chosen_first():
     """A healthy (active) node with lower priority beats a rate-limited higher-priority node."""
     fd, path = tempfile.mkstemp(suffix=".sqlite3")
@@ -353,6 +375,7 @@ if __name__ == "__main__":
     test_xai_is_configured_first_when_key_is_present()
     test_missing_xai_key_keeps_other_providers_configured()
     test_xai_model_is_preferred_over_discovered_models()
+    test_xai_provider_health_uses_its_models_endpoint()
     test_healthy_node_chosen_first()
     test_dead_node_sorted_last()
     test_success_resets_failures()
