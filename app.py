@@ -282,6 +282,7 @@ SKIP_MODEL_KEYWORDS = (
 )
 
 PROVIDERS = [
+    {"name": "xai", "type": "openai", "base_url": "https://api.x.ai/v1", "env": "XAI_API_KEY"},
     {"name": "groq", "type": "openai", "base_url": "https://api.groq.com/openai/v1", "env": "GROQ_API_KEY"},
     {"name": "gemini", "type": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta", "env": "GEMINI_API_KEY"},
     {"name": "openrouter", "type": "openai", "base_url": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY"},
@@ -387,6 +388,14 @@ class AutoLLM:
                 return None, f"{name}: cooldown"
             cached = self._cached_model.get(name)
 
+        preferred_model = (
+            os.environ.get("XAI_MODEL", "grok-3-mini").strip() or "grok-3-mini"
+            if name == "xai"
+            else ""
+        )
+        if preferred_model and cached != preferred_model:
+            cached = None
+
         def _invoke(mid: str) -> tuple[Optional[str], int, str]:
             try:
                 if ptype == "gemini":
@@ -424,6 +433,8 @@ class AutoLLM:
                 self._cached_model.pop(name, None)
 
         cands = _discover_gemini_models(base_url, api_key) if ptype == "gemini" else _discover_openai_models(base_url, api_key, name)
+        if preferred_model:
+            cands = [preferred_model, *(candidate for candidate in cands if candidate != preferred_model)]
         last_err = f"{name}: no models"
         for cand in cands:
             if cand == cached:

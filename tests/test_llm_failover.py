@@ -12,12 +12,15 @@ or:
 """
 
 import hashlib
+import importlib.util
 import os
 import sqlite3
 import sys
 import tempfile
 import time
+import types
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 # ---------------------------------------------------------------------------
 # Minimal inline replica of the Database health methods so the tests run
@@ -144,6 +147,93 @@ def _sort_key(node_id, priority, health):
 # Tests
 # ---------------------------------------------------------------------------
 
+def _load_app():
+    """Load app.py with lightweight stubs for optional runtime dependencies."""
+    telebot = types.ModuleType("telebot")
+    telebot_types = types.ModuleType("telebot.types")
+    apscheduler = types.ModuleType("apscheduler")
+    apscheduler.__path__ = []
+    schedulers = types.ModuleType("apscheduler.schedulers")
+    schedulers.__path__ = []
+    background = types.ModuleType("apscheduler.schedulers.background")
+    background.BackgroundScheduler = object
+    telebot_types.BotCommand = object
+    telebot_types.InlineKeyboardButton = object
+    telebot_types.InlineKeyboardMarkup = object
+    modules = {
+        "telebot": telebot,
+        "telebot.types": telebot_types,
+        "apscheduler": apscheduler,
+        "apscheduler.schedulers": schedulers,
+        "apscheduler.schedulers.background": background,
+    }
+    spec = importlib.util.spec_from_file_location(
+        "ai_news_bot_app", os.path.join(os.path.dirname(__file__), "..", "app.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, modules):
+        spec.loader.exec_module(module)
+    return module
+
+
+def test_xai_is_configured_first_when_key_is_present():
+    app = _load_app()
+    with patch.dict(os.environ, {"XAI_API_KEY": "xai-test-key", "GROQ_API_KEY": "groq-test-key"}, clear=True):
+        providers = app.AutoLLM().configured_providers()
+
+    assert providers[0]["name"] == "xai"
+    assert providers[0]["base_url"] == "https://api.x.ai/v1"
+    assert {provider["name"] for provider in providers} == {"xai", "groq"}
+    print("[PASS] test_xai_is_configured_first_when_key_is_present")
+
+
+def test_missing_xai_key_keeps_other_providers_configured():
+    app = _load_app()
+    with patch.dict(os.environ, {"GROQ_API_KEY": "groq-test-key"}, clear=True):
+        providers = app.AutoLLM().configured_providers()
+
+    assert [provider["name"] for provider in providers] == ["groq"]
+    print("[PASS] test_missing_xai_key_keeps_other_providers_configured")
+
+
+def test_xai_model_is_preferred_over_discovered_models():
+    app = _load_app()
+    response = types.SimpleNamespace(
+        ok=True,
+        status_code=200,
+        text="",
+        json=lambda: {"choices": [{"message": {"content": "ok"}}]},
+    )
+    provider = {
+        "name": "xai",
+        "type": "openai",
+        "base_url": "https://api.x.ai/v1",
+        "api_key": "xai-test-key",
+    }
+    with (
+        patch.dict(os.environ, {"XAI_MODEL": "grok-custom"}),
+        patch.object(app, "_discover_openai_models", return_value=["other-model"]),
+        patch.object(app.requests, "post", return_value=response) as post,
+    ):
+        result, error = app.AutoLLM()._try_provider(provider, [{"role": "user", "content": "hi"}], 10)
+
+    assert result == "ok"
+    assert not error
+    assert post.call_args.kwargs["json"]["model"] == "grok-custom"
+
+    with (
+        patch.dict(os.environ, {}, clear=True),
+        patch.object(app, "_discover_openai_models", return_value=["other-model"]),
+        patch.object(app.requests, "post", return_value=response) as post,
+    ):
+        result, error = app.AutoLLM()._try_provider(provider, [{"role": "user", "content": "hi"}], 10)
+
+    assert result == "ok"
+    assert not error
+    assert post.call_args.kwargs["json"]["model"] == "grok-3-mini"
+    print("[PASS] test_xai_model_is_preferred_over_discovered_models")
+
+
 def test_healthy_node_chosen_first():
     """A healthy (active) node with lower priority beats a rate-limited higher-priority node."""
     fd, path = tempfile.mkstemp(suffix=".sqlite3")
@@ -260,6 +350,9 @@ def test_health_rows_survive_reconnect():
 
 
 if __name__ == "__main__":
+    test_xai_is_configured_first_when_key_is_present()
+    test_missing_xai_key_keeps_other_providers_configured()
+    test_xai_model_is_preferred_over_discovered_models()
     test_healthy_node_chosen_first()
     test_dead_node_sorted_last()
     test_success_resets_failures()
