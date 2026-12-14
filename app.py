@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import hashlib
 import html
@@ -282,6 +283,7 @@ SKIP_MODEL_KEYWORDS = (
 )
 
 PROVIDERS = [
+    {"name": "xai", "type": "openai", "base_url": "https://api.x.ai/v1", "env": "XAI_API_KEY"},
     {"name": "groq", "type": "openai", "base_url": "https://api.groq.com/openai/v1", "env": "GROQ_API_KEY"},
     {"name": "gemini", "type": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta", "env": "GEMINI_API_KEY"},
     {"name": "openrouter", "type": "openai", "base_url": "https://openrouter.ai/api/v1", "env": "OPENROUTER_API_KEY"},
@@ -358,6 +360,34 @@ class AutoLLM:
         ]
 
     @staticmethod
+    def check_provider(prov: dict) -> tuple[bool, float]:
+        started = time.monotonic()
+        try:
+            url = f"{prov['base_url'].rstrip('/')}/models"
+            if prov["type"] == "gemini":
+                response = requests.get(
+                    url,
+                    headers={"x-goog-api-key": prov["api_key"]},
+                    timeout=15,
+                )
+                if response.status_code in (401, 403):
+                    response = requests.get(
+                        url,
+                        params={"key": prov["api_key"]},
+                        timeout=15,
+                    )
+            else:
+                response = requests.get(
+                    url,
+                    headers={"Authorization": "Bearer " + prov["api_key"]},
+                    timeout=15,
+                )
+            healthy = response.ok
+        except Exception:
+            healthy = False
+        return healthy, (time.monotonic() - started) * 1000
+
+    @staticmethod
     def _call_gemini(base_url: str, api_key: str, model: str, messages: list[dict], max_tokens: int) -> requests.Response:
         url = f"{base_url.rstrip('/')}/models/{model}:generateContent"
         sys_parts, contents = [], []
@@ -386,6 +416,14 @@ class AutoLLM:
             if time.time() < self._cooldown_until.get(name, 0):
                 return None, f"{name}: cooldown"
             cached = self._cached_model.get(name)
+
+        preferred_model = (
+            os.environ.get("XAI_MODEL", "grok-3-mini").strip() or "grok-3-mini"
+            if name == "xai"
+            else ""
+        )
+        if preferred_model and cached != preferred_model:
+            cached = None
 
         def _invoke(mid: str) -> tuple[Optional[str], int, str]:
             try:
@@ -424,6 +462,8 @@ class AutoLLM:
                 self._cached_model.pop(name, None)
 
         cands = _discover_gemini_models(base_url, api_key) if ptype == "gemini" else _discover_openai_models(base_url, api_key, name)
+        if preferred_model:
+            cands = [preferred_model, *(candidate for candidate in cands if candidate != preferred_model)]
         last_err = f"{name}: no models"
         for cand in cands:
             if cand == cached:
@@ -1313,6 +1353,27 @@ def register_handlers(bot: telebot.TeleBot, db: Database, llm: AutoLLM) -> None:
             txt += f"\n• آخر خطأ: {llm.last_error[:220]}"
         bot.reply_to(msg, txt)
 
+    @bot.message_handler(commands=["providers"])
+    def cmd_providers(msg):
+        if not _allowed(msg):
+            return
+        providers = llm.configured_providers()
+        if not providers:
+            bot.reply_to(msg, "لا توجد مفاتيح لمزودي الذكاء الاصطناعي.")
+            return
+        bot.reply_to(msg, "⏳ أفحص صحة المزودين وزمن الاستجابة...")
+
+        def _send_health():
+            with ThreadPoolExecutor(max_workers=len(providers)) as executor:
+                results = list(executor.map(llm.check_provider, providers))
+            lines = [
+                f"• {provider['name']}: {'✅ متاح' if healthy else '❌ غير متاح'} — {latency:.0f} ms"
+                for provider, (healthy, latency) in zip(providers, results)
+            ]
+            bot.send_message(msg.chat.id, "🩺 صحة مزودي الذكاء الاصطناعي:\n" + "\n".join(lines))
+
+        threading.Thread(target=_send_health, daemon=True).start()
+
     @bot.message_handler(commands=["trending"])
     def cmd_trending(msg):
         if not _allowed(msg):
@@ -1550,6 +1611,7 @@ def main() -> None:
             BotCommand("vault", "آخر محفوظات خزنتك"),
             BotCommand("prefs", "الفلتر المتعلّم"),
             BotCommand("status", "حالة البوت"),
+            BotCommand("providers", "صحة مزودي الذكاء وزمن الاستجابة"),
         ])
     except Exception as exc:
         log.warning("Setup warning: %s", exc)
