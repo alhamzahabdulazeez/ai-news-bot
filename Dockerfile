@@ -9,10 +9,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code (single-file monolith)
-COPY app.py .
+# Copy application code (main entry + modules)
+COPY app.py deals.py ./
+# Optional modular helpers (present in repo; safe if unused)
+COPY gemini_api.py github_api.py rss_parser.py scheduler.py state_manager.py telegram_handlers.py ./
 
-# Fix broken Arabic UTF-8 encoding in app.py
+# Fix broken Arabic UTF-8 encoding in app.py if needed
 RUN pip install --no-cache-dir ftfy && python -c "import pathlib, ftfy; p = pathlib.Path('app.py'); p.write_text(ftfy.fix_encoding(p.read_text(encoding='utf-8')), encoding='utf-8')"
 
 # Data dir — on Railway, attach a Railway Volume mounted at /app/data so the
