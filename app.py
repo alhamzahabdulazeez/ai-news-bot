@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 import telebot
@@ -767,7 +768,12 @@ def fetch_bounties(db: Database, limit: int = 3) -> list[dict]:
             labels = ", ".join(lb.get("name", "") for lb in iss.get("labels", []))
             money = re.findall(r"\$\s?\d[\d,]*(?:\.\d+)?", f"{title} {labels} {body}")
             reward = money[0] if money else "مكافأة مالية مفتوحة"
-            repo_name = "/".join(url.split("/")[3:5]) if "github.com/" in url else ""
+            parsed_url = urlparse(url)
+            repo_name = (
+                "/".join(parsed_url.path.strip("/").split("/")[:2])
+                if parsed_url.scheme in {"http", "https"} and parsed_url.hostname == "github.com"
+                else ""
+            )
             summary = f"المكافأة: {reward} | المستودع: {repo_name} | الوسوم: {labels or 'bounty'}"
             if _pref_score(db, f"{title} {summary}") <= -2:
                 continue
@@ -1301,7 +1307,10 @@ def _auto_tag(text: str) -> str:
         return "#مهارة"
     if any(k in low for k in ("bounty", "algora", "$", "ربح", "مشروع", "فكرة")):
         return "#فكرة_ربح"
-    if "github.com/" in low:
+    if any(
+        urlparse(candidate.rstrip(".,);")).hostname in {"github.com", "www.github.com"}
+        for candidate in re.findall(r"https?://\S+", low)
+    ):
         return "#أداة"
     if "http://" in low or "https://" in low:
         return "#رابط"

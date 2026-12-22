@@ -2,9 +2,11 @@
 
 import ast
 import __future__
+import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -99,6 +101,16 @@ class AppBiDiTests(unittest.TestCase):
         self.assertIn("العنوان بالإنجليزية في سطر مستقل", APP_SOURCE)
         self.assertIn("رقم CVE وحده في سطر مستقل", APP_SOURCE)
         self.assertTrue(APP_SOURCE.rstrip().endswith('if __name__ == "__main__":\n    main()'))
+
+    def test_auto_tag_requires_github_host(self) -> None:
+        auto_tag = _load_function(
+            "_auto_tag",
+            {"re": re, "urlparse": urlparse},
+        )
+
+        self.assertEqual(auto_tag("https://github.com/owner/repo"), "#أداة")
+        self.assertEqual(auto_tag("https://example.com/github.com/owner/repo"), "#رابط")
+        self.assertEqual(auto_tag("https://github.com.evil/owner/repo"), "#رابط")
 
 
 if __name__ == "__main__":
